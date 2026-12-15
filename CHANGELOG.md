@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the `version` field of
 `plugins/cross-model-toolkit/.claude-plugin/plugin.json`. Dates from git history.
 
+## [Unreleased]
+
+### Added
+- `deepseek/deepseek-v4.1-flash-1214` (2026-12-15; dated snapshot, `deepseek-v4.1-flash-1017` stays): 1M context,
+  text+image, reasoning with granular effort (max/high/low/none), all capability flags on; verified against OpenRouter
+  `/api/v1/models`. Now **13** models are flagged `supports_extended_thinking`. Guard pins re-signed.
+
+### Changed
+- `config/pal_price_table.json` re-verified against OpenRouter on 2026-12-15 (prices had dropped since 2026-09-17)
+  and extended with `deepseek/deepseek-v4.1-flash-1214` and `z-ai/glm-5.3-flash`.
+
 ## [1.6.0] — 2026-10-24
 
 ### Changed

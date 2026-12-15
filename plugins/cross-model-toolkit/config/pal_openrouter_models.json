@@ -2,13 +2,13 @@
   "_README": {
     "purpose": "SUPERSET OpenRouter registry wired by default via OPENROUTER_MODELS_CONFIG_PATH in .mcp.json. PAL loads exactly ONE registry file and REPLACES its bundled one (providers/registries/base.py:42-44), so this file must contain BOTH PAL's bundled models AND our curated entries — otherwise the other models would lose their correct context windows.",
     "generated_by": "GENERATED FILE — do not edit by hand. Built by scripts/build_registry.py; edit config/pal_registry_overlay.json instead and re-run the script.",
-    "provenance": "Base = conf/openrouter_models.json of sergiobe31/pal-mcp-server @ e4ffd3609b56882510ccdca27883eea15d85b68a (the SHA pinned in .mcp.json, branch openrouter-reasoning), fetched at build time. Overlay = config/pal_registry_overlay.json: 12 curated model entries + field overrides on 11 base models.",
+    "provenance": "Base = conf/openrouter_models.json of sergiobe31/pal-mcp-server @ e4ffd3609b56882510ccdca27883eea15d85b68a (the SHA pinned in .mcp.json, branch openrouter-reasoning), fetched at build time. Overlay = config/pal_registry_overlay.json: 13 curated model entries + field overrides on 11 base models.",
     "why_glm": "The plugin's headline feature is GLM-5.2 at its full 1,048,576-token window. Without this file GLM falls back to PAL's generic ~32K (providers/openrouter.py:_lookup_capabilities), capping per-call file budget to ~3.5K tokens. With 1M declared here, per-call file budget becomes ~268K (window x0.8 content x0.4 files x0.8 guard; utils/model_context.py + utils/file_utils.py:843-850).",
-    "reasoning_policy": "12 models have supports_extended_thinking:true — deepseek/deepseek-v4-pro, deepseek/deepseek-v4.1-flash, deepseek/deepseek-v4.1-flash-1017, minimax/minimax-m3, moonshotai/kimi-k3, openai/gpt-5.6-sol-pro, qwen/qwen3.8-flash, tencent/hy3, xiaomi/mimo-v2.6-flash, z-ai/glm-5.2, z-ai/glm-5.3, z-ai/glm-5.3-flash — so by default those 12 get OpenRouter reasoning (the fork maps PAL thinking_mode -> reasoning effort; max -> xhigh). The overlay also forces supports_extended_thinking:false on 11 base models that upstream ships with the flag true (upstream default; our fork's reasoning for those models is unverified), keeping the shipped reasoning default limited to the verified entries. Flip flags in the overlay, not here.",
+    "reasoning_policy": "13 models have supports_extended_thinking:true — deepseek/deepseek-v4-pro, deepseek/deepseek-v4.1-flash, deepseek/deepseek-v4.1-flash-1017, deepseek/deepseek-v4.1-flash-1214, minimax/minimax-m3, moonshotai/kimi-k3, openai/gpt-5.6-sol-pro, qwen/qwen3.8-flash, tencent/hy3, xiaomi/mimo-v2.6-flash, z-ai/glm-5.2, z-ai/glm-5.3, z-ai/glm-5.3-flash — so by default those 13 get OpenRouter reasoning (the fork maps PAL thinking_mode -> reasoning effort; max -> xhigh). The overlay also forces supports_extended_thinking:false on 11 base models that upstream ships with the flag true (upstream default; our fork's reasoning for those models is unverified), keeping the shipped reasoning default limited to the verified entries. Flip flags in the overlay, not here.",
     "resync_instructions": "After bumping the PAL SHA in .mcp.json or editing config/pal_registry_overlay.json, run: python3 scripts/build_registry.py. Use --check in CI to fail if the committed registry differs from a fresh build.",
     "glm_entry_verified": "z-ai/glm-5.2 confirmed on OpenRouter /api/v1/models: single slug, context_length 1,048,576, no separate [1m] variant. Verified 2026-06-30.",
-    "base_model_count": 39,
-    "overlay_model_count": 12,
+    "base_model_count": 40,
+    "overlay_model_count": 13,
     "overlay_override_count": 11
   },
   "models": [
@@ -674,6 +674,24 @@
       "max_image_size_mb": 20.0,
       "allow_code_generation": true,
       "description": "DeepSeek V4.1 Flash snapshot 1017 (dated sibling of deepseek/deepseek-v4.1-flash, which stays in the registry). 1M context, 393K output, multimodal (text+image->text), reasoning with granular effort. context_length=1048576, max_completion_tokens=393216, full supported_parameters (reasoning, reasoning_effort, include_reasoning, structured_outputs, tools, tool_choice, response_format, seed, logprobs, ...) verified against OpenRouter /api/v1/models on 2026-10-19. Pricing $0.30/M in, $1.20/M out. UNTESTED with the plugin at add time (added on user request for debates).",
+      "intelligence_score": 15
+    },
+    {
+      "model_name": "deepseek/deepseek-v4.1-flash-1214",
+      "aliases": [
+        "deepseek-v4.1-flash-1214",
+        "dsv41flash1214",
+        "v41flash1214"
+      ],
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": true,
+      "max_image_size_mb": 20.0,
+      "allow_code_generation": true,
+      "description": "DeepSeek V4.1 Flash snapshot 1214 (December 14 update for coding agents and computer use; dated sibling of deepseek/deepseek-v4.1-flash-1017, which stays in the registry). 1M context, multimodal (text+image->text), reasoning with granular effort (supported_efforts=[max, high, low, none], default high, NOT mandatory). context_length=1048576; max_completion_tokens reported 943718 (provider remaining-context artifact, same as the 1017 sibling today) -> conservatively set to 393216, aligned with the 1017 entry (over-declaring is safe). Full supported_parameters (reasoning, reasoning_effort, include_reasoning, structured_outputs, tools, tool_choice, parallel_tool_calls, response_format, temperature, seed, logprobs, ...) verified against OpenRouter /api/v1/models on 2026-12-15 (canonical slug deepseek/deepseek-v4.1-flash-20261214). Pricing $0.018/M in, $0.30/M out (cache read $0.0045/M). UNTESTED with the plugin at add time (added on user request as the default DeepSeek reviewer for the guardrail and for debates in rule_extraction).",
       "intelligence_score": 15
     },
     {
