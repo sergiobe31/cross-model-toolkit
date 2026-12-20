@@ -1,0 +1,13 @@
+{
+  "conversation_timeout_hours": 3,
+  "default_model": "auto",
+  "disabled_tools": [
+    "clink"
+  ],
+  "fork_commit": "e4ffd3609b56882510ccdca27883eea15d85b68a",
+  "fork_modules_sha256": "37f3ff499e6a111d37a0ef03e3ff8318f0bf3bfc06c84327540b6002a77cfae2",
+  "locale": "",
+  "max_conversation_turns": 50,
+  "registry_sha256": "25c109d8c58904ea1bf26d2d367a84f48c0d7d332e4fb80d37955aa23c37aa72",
+  "secret_scan_config_sha256": "359767e7881bfc35ca27a56874b87fe8f8c1c7e334f417a574d560aa0f64e354"
+}

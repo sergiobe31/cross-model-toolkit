@@ -11,7 +11,7 @@ as deployed in the `rule_extraction` project.
   (`sergiobe31/pal-mcp-server@e4ffd3609b56882510ccdca27883eea15d85b68a`) with the OpenRouter
   reasoning patch.
 - **Registry:** the same generated superset `config/pal_openrouter_models.json` (27 upstream base
-  models + 12 curated overlay entries, 12 flagged `supports_extended_thinking`), wired via
+  models + 13 curated overlay entries, 13 flagged `supports_extended_thinking`), wired via
   `OPENROUTER_MODELS_CONFIG_PATH`. The project keeps **no copy**: both of its launchers point that
   variable at this repo's generated file by absolute path, so the registry cannot drift.
 - **Env:** `DEFAULT_MODEL=auto`, no `OPENROUTER_ALLOWED_MODELS` — any OpenRouter model per call;
@@ -25,7 +25,7 @@ as deployed in the `rule_extraction` project.
 |---|---|---|
 | Install | `/plugin marketplace add` + `/plugin install` | Manual: wire the server in the project's `.mcp.json` |
 | API key | `userConfig` (`sensitive`) → system keychain | `OPENROUTER_API_KEY` in the project's `.env` (gitignored), loaded by a bootstrapper |
-| Launch | `.mcp.json` runs `uvx` directly (plain PAL) | `.mcp.json` runs `mcp/pal_guarded_server.sh` (guard in-process, STRICT); `mcp/pal_server.sh` is the unguarded fallback. Both source `.env`, export the registry path and `exec uvx ...` |
+| Launch | `.mcp.json` runs the guard through `uvx`, signed file list not required (since v2.0.0) | `.mcp.json` runs `mcp/pal_guarded_server.sh` (guard in-process, STRICT); `mcp/pal_server.sh` is the unguarded fallback. Both source `.env`, export the registry path and `exec uvx ...` |
 | Tool names | `mcp__plugin_cross-model-toolkit_pal__*` | `mcp__pal__*` |
 | Skills | Plugin-namespaced: `/cross-model-toolkit:debate` | User-scope: `~/.kimi-code/skills/{debate,interceptor}/SKILL.md` |
 | Shared references | `plugins/.../references/*.md` | `~/.kimi-code/skills/pal-references/{pal-call-conventions,adjudication-protocol}.md` |

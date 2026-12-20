@@ -29,7 +29,8 @@ fail-closed: an unwritable ledger is itself a HARD-FAIL.
 
 Env:
   PAL_LEDGER=1        enable ledger mode unless --no-ledger is given
-  PAL_STATE_DIR=PATH  override the state directory (used by tests)
+  PAL_STATE_DIR=PATH  override the state directory (the plugin's .mcp.json points
+                      it at the folder that survives updates; also used by tests)
 
 Usage:
   pal_pre_send_check.py --payload FILE [--payload FILE ...]
@@ -164,6 +165,18 @@ def load_prices(path: str):
         age = None
     return data, ("ok" if age is not None and age <= STALE_WARN_DAYS else
                   f"price table stale (updated {updated}, >{STALE_WARN_DAYS}d)")
+
+
+def table_price(model: str, path: str):
+    """``(price, source)`` from the committed table, or ``(None, reason)``."""
+    prices, status = load_prices(path)
+    if prices is None:
+        return None, status
+    if model not in prices.get("prices", {}):
+        return None, f"no price for {model} — update {path}"
+    if status != "ok":
+        return None, status
+    return prices["prices"][model], f"prices updated {prices['updated']}"
 
 
 def canon(path: str) -> str:
@@ -348,6 +361,11 @@ def run_check(
     max_tokens=None,
     max_usd=None,
     price_table=DEFAULT_PRICE_TABLE,
+    price=None,                # modo guard: (precio, fuente) ya consultado
+                               # (pal_prices.lookup); si None, price_table
+    token_texts=None,          # modo guard: lo que de verdad se envía, una vez
+                               # cada cosa; si None se cuentan los textos
+                               # escaneados (en el guard repiten los adjuntos)
     output_allowance=DEFAULT_OUTPUT_ALLOWANCE,
     state=None,                # si None: state_dir()
     extra_entry_fields=None,   # dict MERGEADO en la entry del ledger (modo guard);
@@ -449,33 +467,33 @@ def run_check(
                                  f"{canon(path)} is not a payload nor a declared extra"))
 
     # 2) token estimate + budget
-    total_tokens = sum(est_tokens(t) for _, t in texts)
+    if token_texts is None:
+        token_texts = [t for _, t in texts]
+    total_tokens = sum(est_tokens(t) for t in token_texts)
     if max_tokens and total_tokens > max_tokens:
         failures.append(("budget", "token-estimate", "max-tokens",
                          f"est. {total_tokens} > ceiling {max_tokens}"))
 
-    cost_line = "cost estimate: SKIPPED (pass --model)"
+    if price is None:
+        price = table_price(model, price_table) if model else (None, "pass --model")
+    p, source = price
     cost_total = None
-    if model:
-        prices, status = load_prices(price_table)
-        if prices is None:
-            cost_line = f"cost estimate: SKIPPED ({status})"
-        elif model not in prices.get("prices", {}):
-            cost_line = (f"cost estimate: SKIPPED (no price for {model} — "
-                         f"update {price_table})")
-        elif status != "ok":
-            cost_line = f"cost estimate: SKIPPED ({status})"
-        else:
-            p = prices["prices"][model]
-            cost_in = total_tokens / 1e6 * p["input"]
-            cost_out = total_tokens * output_allowance / 1e6 * p["output"]
-            cost_total = cost_in + cost_out
-            cost_line = (f"cost estimate: ${cost_in:.4f} in + ${cost_out:.4f} "
-                         f"out-allowance ({output_allowance}x) = ${cost_total:.4f} "
-                         f"(prices updated {prices['updated']})")
-            if max_usd and cost_total > max_usd:
-                failures.append(("budget", "cost-estimate", "max-usd",
-                                 f"est. ${cost_total:.4f} > ceiling ${max_usd:.4f}"))
+    if p is None:
+        cost_line = f"cost estimate: SKIPPED ({source})"
+        if max_usd:
+            # a ceiling that cannot be checked must not look like one that passed
+            failures.append(("budget", "cost-estimate", "no-price",
+                             f"cannot check the ${max_usd:.4f} ceiling: {source}"))
+    else:
+        cost_in = total_tokens / 1e6 * p["input"]
+        cost_out = total_tokens * output_allowance / 1e6 * p["output"]
+        cost_total = cost_in + cost_out
+        cost_line = (f"cost estimate: ${cost_in:.4f} in + ${cost_out:.4f} "
+                     f"out-allowance ({output_allowance}x) = ${cost_total:.4f} "
+                     f"({source})")
+        if max_usd and cost_total > max_usd:
+            failures.append(("budget", "cost-estimate", "max-usd",
+                             f"est. ${cost_total:.4f} > ceiling ${max_usd:.4f}"))
 
     # 3) ledger record (fail-closed here)
     entry = None

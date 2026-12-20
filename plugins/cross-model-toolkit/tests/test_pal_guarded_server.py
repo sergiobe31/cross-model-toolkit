@@ -37,6 +37,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import types
 
@@ -60,6 +61,7 @@ def _load(name, path):
 # ---------------------------------------------------------------------------
 pre_check = _load("pal_pre_send_check", os.path.join(SCRIPTS, "pal_pre_send_check.py"))
 guard_pins = _load("pal_guard_pins", os.path.join(SCRIPTS, "pal_guard_pins.py"))
+pal_prices = _load("pal_prices", os.path.join(SCRIPTS, "pal_prices.py"))
 
 # ---------------------------------------------------------------------------
 # Fork stubs
@@ -166,6 +168,7 @@ class OpenAICompatibleProvider:
     instances = []
     response_text = "STUB MODEL RESPONSE"
     raise_exc = None
+    usage = None  # what the fake answer says it consumed
 
     def __init__(self):
         self.calls = []
@@ -175,10 +178,20 @@ class OpenAICompatibleProvider:
     def generate_content(self, prompt, model_name=None, system_prompt=None,
                          temperature=None, **kw):
         self.calls.append({"prompt": prompt, "model_name": model_name,
-                           "system_prompt": system_prompt})
+                           "system_prompt": system_prompt, **kw})
         if OpenAICompatibleProvider.raise_exc is not None:
             raise OpenAICompatibleProvider.raise_exc
+        self._extract_usage(types.SimpleNamespace(usage=OpenAICompatibleProvider.usage))
         return StubModelResponse(content=OpenAICompatibleProvider.response_text)
+
+    def _extract_usage(self, response):
+        return {}
+
+    def _resolve_model_name(self, model_name):
+        return {"stub-alias": "stub-model"}.get(model_name, model_name)
+
+    def get_capabilities(self, model_name):
+        return types.SimpleNamespace(max_output_tokens=100_000)
 
     @property
     def client(self):
@@ -538,6 +551,7 @@ for name, mod in [
 # ---------------------------------------------------------------------------
 guard = _load("pal_guarded_server", os.path.join(SCRIPTS, "pal_guarded_server.py"))
 guard.install_generate_content_guard()
+guard.install_usage_hook()
 guard.install_http_hook()
 
 # ---------------------------------------------------------------------------
@@ -551,6 +565,12 @@ def _reset_stubs(tmp_path, monkeypatch):
     monkeypatch.delenv("PAL_GUARD_STRICT", raising=False)
     monkeypatch.delenv("PAL_REQ_DUMP", raising=False)
     monkeypatch.delenv("DISABLED_TOOLS", raising=False)
+    monkeypatch.delenv("PAL_GUARD_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("PAL_GUARD_MAX_USD", raising=False)
+    # no test may reach the network; USD per million tokens
+    monkeypatch.setattr(pal_prices, "_fetch",
+                        lambda model: [[0, 1.0, 10.0]])
+    OpenAICompatibleProvider.usage = None
     OpenAICompatibleProvider.instances.clear()
     OpenAICompatibleProvider.response_text = "STUB MODEL RESPONSE"
     OpenAICompatibleProvider.raise_exc = None
@@ -1293,6 +1313,7 @@ def test_pins_update_verify_mismatch_and_missing(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OPENROUTER_MODELS_CONFIG_PATH", str(registry))
     state = tmp_path / "state"
 
+    monkeypatch.setattr(guard_pins, "RELEASE_PINS", str(tmp_path / "none.json"))
     with pytest.raises(SystemExit) as e:
         guard.verify_pins(str(state))
     assert e.value.code == 2
@@ -1340,7 +1361,29 @@ def test_pins_detect_loosened_secret_rules(tmp_path, monkeypatch):
     assert e.value.code == 1
 
 
-def test_heartbeat_writes_entry(tmp_path):
+def test_release_pins_serve_a_fresh_install_and_a_local_signature_wins(
+        tmp_path, monkeypatch):
+    fork = _make_fork_tree(tmp_path)
+    monkeypatch.setattr(server_stub, "__file__", str(fork / "server.py"))
+    release = tmp_path / "release.json"
+    monkeypatch.setattr(guard_pins, "RELEASE_PINS", str(release))
+    assert guard_pins.main(["--release"]) == 0
+    state = tmp_path / "state"
+    assert guard.verify_pins(str(state)) is None  # nothing signed locally
+
+    guard_pins.update(str(state))
+    release.write_text("{}")
+    assert guard.verify_pins(str(state)) is None  # the local one is in force
+
+
+def test_local_signature_does_not_follow_the_data_folder(monkeypatch, tmp_path):
+    # PAL_STATE_DIR survives plugin updates; a signature must not
+    monkeypatch.setenv("PAL_STATE_DIR", str(tmp_path))
+    assert not guard_pins.pins_file().startswith(str(tmp_path))
+
+
+def test_heartbeat_writes_entry(tmp_path, monkeypatch):
+    monkeypatch.setattr(guard_pins, "active_pins_file", lambda: str(tmp_path / "no"))
     guard.write_heartbeat(str(tmp_path / "state"))
     (entry,) = read_jsonl(tmp_path / "state" / "guard_sessions.jsonl")
     assert entry["pid"] == os.getpid()
@@ -1426,3 +1469,153 @@ def test_coverage_extra_extends_mcp_path_check_and_exclusions(tmp_path):
     assert code2 == 1
     assert any(f[0] == "mcp-path" for f in failures2)
     assert entry2["exclusions"]["missing_from_payload"] == [os.path.realpath(history)]
+
+
+# --- spending: estimate, ceilings, real usage --------------------------------
+
+def _ask(tmp_path, prompt="hello\n", **extra):
+    tool = new_tool()
+    args = {"prompt": prompt, "working_directory_absolute_path": str(tmp_path), **extra}
+    return tool, (lambda: asyncio.run(tool.execute(args)))
+
+
+def _rejected(tmp_path, send):
+    with pytest.raises(ToolExecutionError):
+        send()
+    (sc,) = sidecar_entries(tmp_path)
+    assert sc["phase"] == "guard_reject"
+    assert "usage" not in sc  # nothing was sent, nothing to pay
+    return [f["label"] for f in sc["failures"]]
+
+
+def test_estimate_counts_attachments_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAL_GUARD_STRICT", "0")
+    big = make_file(tmp_path, "big.py", "x = 1\n" * 5000)
+    tool, send = _ask(tmp_path, absolute_file_paths=[big])
+    send()
+    (sent,) = tool.provider.calls
+    (entry,) = ledger_entries(tmp_path)
+    assert entry["est_tokens"] == (pre_check.est_tokens(sent["prompt"])
+                                   + pre_check.est_tokens(sent["system_prompt"] or ""))
+
+
+@pytest.mark.parametrize("env, label", [
+    ({"PAL_GUARD_MAX_TOKENS": "100"}, "max-tokens"),
+    ({"PAL_GUARD_MAX_USD": "0.001"}, "max-usd"),
+])
+def test_a_send_over_the_ceiling_is_rejected(tmp_path, monkeypatch, env, label):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    tool, send = _ask(tmp_path, prompt="word " * 1000)
+    assert _rejected(tmp_path, send) == [label]
+    assert tool.provider.calls == []
+
+
+def test_money_ceiling_without_a_known_price_blocks(tmp_path, monkeypatch):
+    monkeypatch.setattr(pal_prices, "_fetch", lambda model: [])
+    monkeypatch.setenv("PAL_GUARD_MAX_USD", "5")
+    tool, send = _ask(tmp_path)
+    assert _rejected(tmp_path, send) == ["no-price"]
+    assert tool.provider.calls == []
+
+
+def test_no_ceiling_means_no_price_needed(tmp_path, monkeypatch):
+    monkeypatch.setattr(pal_prices, "_fetch", lambda model: [])
+    tool, send = _ask(tmp_path)
+    send()
+    assert len(tool.provider.calls) == 1
+    assert "max_output_tokens" not in tool.provider.calls[0]
+
+
+def test_money_ceiling_also_cuts_the_answer(tmp_path, monkeypatch):
+    # $0.10 at $10/M pays for 10k answer tokens; the model could write 100k
+    monkeypatch.setenv("PAL_GUARD_MAX_USD", "0.1")
+    tool, send = _ask(tmp_path)
+    send()
+    assert 9_900 < tool.provider.calls[0]["max_output_tokens"] <= 10_000
+
+
+def test_roomy_money_ceiling_leaves_the_request_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAL_GUARD_MAX_USD", "50")
+    tool, send = _ask(tmp_path)
+    send()
+    assert "max_output_tokens" not in tool.provider.calls[0]
+
+
+@pytest.mark.parametrize("value", ["1,50", "-1", "nan", "inf", "${user_config.x}"])
+def test_main_refuses_a_ceiling_it_cannot_read(monkeypatch, capsys, value):
+    monkeypatch.setenv("PAL_GUARD_MAX_USD", value)
+    assert guard.main() == 1
+    assert "PAL_GUARD_MAX_USD" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["", "0", None])
+def test_empty_or_zero_ceiling_is_none(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv("PAL_GUARD_MAX_USD", value)
+    assert guard.read_caps() == (None, None)
+
+
+def test_real_cost_and_duration_reach_the_sidecar(tmp_path):
+    OpenAICompatibleProvider.usage = {
+        "prompt_tokens": 100, "completion_tokens": 40, "cost": 0.0123,
+        "completion_tokens_details": {"reasoning_tokens": 30}}
+    _tool, send = _ask(tmp_path, model="stub-alias")
+    send()
+    (sc,) = sidecar_entries(tmp_path)
+    assert sc["usage"] == {"model_calls": 1, "input_tokens": 100, "output_tokens": 40,
+                           "reasoning_tokens": 30, "cost_usd": 0.0123}
+    assert sc["duration_s"] >= 0
+    assert sc["model"] == "stub-model"
+
+
+def test_unreported_cost_is_unknown_not_zero(tmp_path):
+    OpenAICompatibleProvider.usage = {"prompt_tokens": 100, "completion_tokens": 40}
+    _tool, send = _ask(tmp_path)
+    send()
+    (sc,) = sidecar_entries(tmp_path)
+    assert sc["usage"]["cost_usd"] is None
+    assert sc["usage"]["output_tokens"] == 40
+
+
+def test_failed_send_keeps_its_duration_and_an_unknown_cost(tmp_path):
+    OpenAICompatibleProvider.raise_exc = ValueError("timeout")
+    _tool, send = _ask(tmp_path)
+    with pytest.raises(ToolExecutionError):
+        send()
+    (sc,) = sidecar_entries(tmp_path)
+    assert (sc["phase"], sc["usage"]["cost_usd"]) == ("post_send_failed", None)
+    assert "duration_s" in sc
+
+
+def test_usage_totals_add_up_every_call_of_the_run():
+    ctx = guard._GuardCtx("run", {})
+    ctx.calls, ctx.usages = 2, [{"cost_usd": 0.1, "byok": True}, {"cost_usd": 0.2}]
+    totals = guard._usage_totals(ctx)
+    assert totals["cost_usd"] == pytest.approx(0.3) and totals["byok"] is True
+    ctx.usages.pop()  # one of the two never reported
+    assert guard._usage_totals(ctx)["cost_usd"] is None
+
+
+# --- first send on a new machine ---------------------------------------------
+
+def test_missing_scanner_is_installed_on_the_first_send(tmp_path, monkeypatch):
+    installed = []
+    monkeypatch.setattr(guard.pal_secret_scan, "binary_path", lambda: str(tmp_path / "no"))
+    monkeypatch.setattr(guard.pal_secret_scan, "install", lambda: installed.append(1))
+    _tool, send = _ask(tmp_path)
+    assert _rejected(tmp_path, send) == ["scan-not-completed"]  # still not there: blocked
+    assert installed == [1]
+
+
+def test_strict_reject_gives_a_command_that_works(tmp_path):
+    f = make_file(tmp_path, "plan.md", "plan\n")
+    _tool, send = _ask(tmp_path, absolute_file_paths=[f])
+    with pytest.raises(ToolExecutionError) as exc:
+        send()
+    detail = json.loads(exc.value.payload)["metadata"]["failures"][0]["detail"]
+    command = detail.split("Create it with: ")[1].split(". Without")[0]
+    command = (command.replace("<file> [--file ...]", f).replace("<slug>", "demo")
+               .replace("python3", sys.executable, 1))
+    subprocess.run(command, shell=True, check=True, capture_output=True)
+    assert (tmp_path / "state" / "manifests" / "demo.json").exists()

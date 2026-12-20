@@ -7,8 +7,9 @@ read the TL;DR.
 ## TL;DR
 
 - The second-model **engine** — the PAL MCP server and *all* of its tools — is **not mine**. It's
-  [`BeehiveInnovations/pal-mcp-server`](https://github.com/BeehiveInnovations/pal-mcp-server), run
-  as-is via `uvx`. This is the single biggest functional piece of the toolkit.
+  [`BeehiveInnovations/pal-mcp-server`](https://github.com/BeehiveInnovations/pal-mcp-server), run via
+  `uvx` from a **minimal fork** of mine that adds one patch (section 1 below). This is the single
+  biggest functional piece of the toolkit.
 - The **`/interceptor` skeleton** and its SKILL conventions came from
   [`affaan-m/ECC`](https://github.com/affaan-m/ECC) (MIT).
 - **`/debate`'s loop design** was adapted (ideas, not code) from
@@ -16,9 +17,10 @@ read the TL;DR.
 - The **"modify, don't execute" guard** is a pattern from
   [`linshenkx/prompt-optimizer`](https://github.com/linshenkx/prompt-optimizer) (no code copied).
 - **What is original here:** the *packaging* into a native Claude Code plugin, the *GLM 1M-context
-  fix*, the *OpenRouter reasoning fix* (a minimal PAL fork), the *claim-by-claim cross-model
-  adjudication discipline*, and the *two skills as written* plus the *documentation* — authored by
-  **Sergio together with Claude** (Anthropic's Claude Code).
+  fix*, the *OpenRouter reasoning fix* (the patch in that fork), the *pre-send guard* (secret check,
+  ceilings, spending log), the *claim-by-claim cross-model adjudication discipline*, and the *skills
+  as written* plus the *documentation* — authored by **Sergio together with Claude** (Anthropic's
+  Claude Code).
 
 ---
 
@@ -31,18 +33,24 @@ Everything that actually talks to the second model (GLM-5.2 by default) — ever
 `debug`, `tracer`, `docgen`, `analyze`, `listmodels`, `apilookup`, `version`) — is the **PAL MCP
 server** — authored by **BeehiveInnovations**. Essentially all of that code is theirs, not mine.
 
-This plugin runs a **minimal fork** of PAL with exactly **one** change: a ~46-line patch to
-`providers/openai_compatible.py` that maps PAL's per-call `thinking_mode` onto OpenRouter's
+This plugin runs a **minimal fork** of PAL with exactly **one** functional change: a ~50-line patch
+to `providers/openai_compatible.py` that maps PAL's per-call `thinking_mode` onto OpenRouter's
 `reasoning` request-body field — so reasoning-capable OpenRouter models actually reason — and
 surfaces the returned reasoning trace. It is gated on the OpenRouter provider **and** the registry's
 `supports_extended_thinking` flag, so it is byte-identical to upstream for every other model and for
-non-OpenRouter providers. Everything else in PAL is upstream's, unmodified.
+non-OpenRouter providers. The fork's only other edits are to its packaging: `mcp` capped below 2.0
+(2.0 removed an API the server uses) in `pyproject.toml` and `requirements.txt`, and the version
+number. Everything else in PAL is upstream's, unmodified.
+
+At run time this plugin's own **guard** (`scripts/pal_guarded_server.py`, original work) starts that
+server inside its process, checks every `chat` call and removes the tools it cannot check. That code
+lives here, not in the fork.
 
 - Upstream source: https://github.com/BeehiveInnovations/pal-mcp-server (commit `7afc7c1`, v9.8.2)
 - Our fork: https://github.com/sergiobe31/pal-mcp-server (branch `openrouter-reasoning`), pinned by
   SHA in `plugins/cross-model-toolkit/.mcp.json`. `git diff 7afc7c1..<fork-sha>` shows exactly the
-  one-file reasoning patch — nothing else.
-- License: per the upstream repo — the fork preserves it; upstream's terms apply.
+  reasoning patch and those packaging lines — nothing else.
+- License: Apache 2.0, per the upstream repo — the fork preserves it; upstream's terms apply.
 
 ### 2. `/interceptor` skeleton & SKILL conventions — `affaan-m/ECC` (MIT)
 
@@ -100,7 +108,7 @@ These are the parts written for this toolkit. They were authored by **Sergio in 
    (`providers/openrouter.py:_lookup_capabilities`), which was silently capping GLM. Declared
    `z-ai/glm-5.2` with its real **1,048,576**-token window so the registry hit bypasses the fallback.
    This is original troubleshooting + fix, not borrowed. *Now wired by **default**: the registry is a
-   generated **superset** (PAL's 27 bundled models at the pinned SHA + a curated overlay: 5 added
+   generated **superset** (PAL's 27 bundled models at the pinned SHA + a curated overlay of added
    entries, incl. GLM @ 1M, plus intentional reasoning-flag overrides on 11 base models — built by
    `scripts/build_registry.py`), so GLM gets its full window while every other model keeps the correct
    one — no opt-in needed. Per-call file budget
@@ -113,9 +121,10 @@ These are the parts written for this toolkit. They were authored by **Sergio in 
    methodology — not any single line of code — is what turns a generic second-model bridge into
    something safe to rely on.
 
-4. **The two skills as written** — `skills/interceptor/SKILL.md` and `skills/debate/SKILL.md`. Built
+4. **The skills as written** — `skills/interceptor/SKILL.md` and `skills/debate/SKILL.md`, built
    on the upstream bones credited above, but the actual phases, rubric, guards, evidence gate,
-   round-cap and adjudication wiring as they stand here are this project's.
+   round-cap and adjudication wiring as they stand here are this project's. `skills/spend/SKILL.md`
+   is original.
 
 5. **The documentation** — `README.md`, `CLAUDE.md`, this `CREDITS.md`, and the *brief* behind
    `cross_model_collab.html` (the visual map: Claude wrote & verified the factual content, GLM-5.2 did the
@@ -123,14 +132,19 @@ These are the parts written for this toolkit. They were authored by **Sergio in 
 
 6. **The OpenRouter reasoning fix** — a minimal, SHA-pinned fork of PAL
    ([`sergiobe31/pal-mcp-server`](https://github.com/sergiobe31/pal-mcp-server), branch
-   `openrouter-reasoning`) whose one-file patch maps PAL's per-call `thinking_mode` onto OpenRouter's
+   `openrouter-reasoning`) whose patch maps PAL's per-call `thinking_mode` onto OpenRouter's
    `reasoning` request field and surfaces the returned trace — so GLM-5.2 actually reasons (xhigh by
-   default). Gated on `supports_extended_thinking` + the OpenRouter provider: the shipped registry flags
-   5 reasoning models (GLM-5.2, deepseek-v4-pro, kimi-k3, minimax-m3, hy3:free) and the fork is
+   default). Gated on `supports_extended_thinking` + the OpenRouter provider: only the models the
+   shipped registry flags reason (list in the README, *Reasoning*) and the fork is
    byte-identical to upstream for every non-flagged model. Diagnosed against upstream source, verified
    live, and reported back
    to upstream ([issue #462](https://github.com/BeehiveInnovations/pal-mcp-server/issues/462)). Original
    work (Sergio + Claude); the fork preserves upstream's license.
+
+7. **The pre-send guard** — `scripts/pal_guarded_server.py` and the scripts around it: secret and
+   forbidden-file checks, per-call ceilings, signed versions, send ledger and spending log. The secret
+   rules themselves are mostly **[gitleaks](https://github.com/gitleaks/gitleaks)**' (MIT, not mine):
+   the guard downloads its official binary, verifies it and runs it; a few extra rules are ours.
 
 ---
 
@@ -139,7 +153,7 @@ These are the parts written for this toolkit. They were authored by **Sergio in 
 It would be wrong to read this repo as "I built a second-model collaboration engine." The heavy
 lifting of *actually talking to a second model* belongs to **pal-mcp-server**, and the two skills grew
 from other people's skeletons and designs. My contribution is the **integration, the 1M-context fix,
-the OpenRouter reasoning fix, the adjudication discipline, and the documentation** — the layer that
+the OpenRouter reasoning fix, the pre-send guard, the adjudication discipline, and the documentation** — the layer that
 turns a generic MCP bridge into a disciplined, installable Claude + GLM workflow where the second
 model is verified rather than trusted. That layer is real and is mine (with Claude); the engine
 underneath is theirs. Credit to all of the above.
@@ -151,13 +165,14 @@ underneath is theirs. Credit to all of the above.
 | Project | Role here | License | Obligation when you share this repo |
 |---|---|---|---|
 | **This toolkit** | the plugin + config + skills + docs | **MIT** (see [LICENSE](LICENSE)) | keep the MIT notice |
-| `pal-mcp-server` | the second-model engine (run via `uvx`) | upstream's own | not redistributed here — see its repo |
+| `pal-mcp-server` | the second-model engine (run via `uvx` from a minimal fork) | **Apache 2.0** | not redistributed here — the fork carries its license |
+| `gitleaks` | secret detection in the guard (downloaded at first use) | **MIT** | not redistributed here — see its repo |
 | `affaan-m/ECC` | `/interceptor` skeleton | **MIT** | preserve ECC's copyright/permission notice on substantial reuse |
 | `prompt-optimizer` | "modify-don't-execute" pattern | copyleft | none — pattern only, no code copied |
 | `llm-argumentation-protocol` | `/debate` loop design | **none stated** (all rights reserved) | don't copy its code; ideas/design only were reused |
 
 The MIT `LICENSE` covers **only this project's own original parts** (the plugin packaging, the
-1M-context config, the cross-model adjudication discipline, the two skills as written, and the docs).
+1M-context config, the guard, the cross-model adjudication discipline, the skills as written, and the docs).
 It does **not** relicense the third-party work above — each upstream keeps its own terms.
 
 If you build on this toolkit, keep this file and the `LICENSE` intact, and respect each upstream

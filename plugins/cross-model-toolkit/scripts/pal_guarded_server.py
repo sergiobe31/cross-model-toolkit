@@ -50,7 +50,8 @@ for ``GuardedChatTool``. Architecture (plan v2, deliberation 2026-09-30):
 - A request-scoped ContextVar (``guard_ctx``) carries the capture; the fork
   keeps per-request state on ``self`` (inherited bug) — the guard does not.
 - Pins (pal_guard_pins.py): the registry file and the fork modules the guard
-  relies on are sha-pinned; startup recomputes and aborts on drift. A
+  relies on are sha-pinned (signature shipped with each release, or a local one);
+  startup recomputes and aborts on drift. A
   heartbeat is appended to ``state/guard_sessions.jsonl``.
 
 - Only ``chat`` may send. Every other fork tool that can reach a model is
@@ -63,6 +64,13 @@ for ``GuardedChatTool``. Architecture (plan v2, deliberation 2026-09-30):
   file (``embedded_matches``), which also exposes fork-side truncation.
 - Every guard_reject in the sidecar carries its cause (``reason`` +
   ``failures``); secret findings never include the value.
+- Spending: PAL_GUARD_MAX_TOKENS / PAL_GUARD_MAX_USD are per-call ceilings (0 or
+  unset = none; anything that is not a number refuses to start). The money one is
+  checked before sending against an estimate at the dearest provider OpenRouter
+  could pick (pal_prices.py), and where the fork forwards
+  ``max_tokens`` the answer is also cut at what the ceiling still allows. What was
+  really spent comes back with each answer and goes to the sidecar as ``usage``
+  (``cost_usd`` as charged by OpenRouter) and ``duration_s``; pal_spend.py adds it up.
 
 Residual (declared in the deliberation): bypassing via the original
 ``pal_server.sh`` has no mechanical defense (visibility = heartbeat + run_id);
@@ -79,12 +87,14 @@ import logging
 import os
 import re
 import sys
+import time
 
 from pal_pre_send_check import (
     LedgerWriteError,
     UsageInputError,
     canon,
     embedded_matches,
+    est_tokens,
     gen_run_id,
     parse_file_blocks,
     run_check,
@@ -93,6 +103,8 @@ from pal_pre_send_check import (
 )
 
 import pal_guard_pins
+import pal_prices
+import pal_secret_scan
 
 # Pinned fork imports (stubbed via sys.modules in tests). The whole point of
 # the pins is that these come from the checkout pinned in .mcp.json.
@@ -103,7 +115,7 @@ from tools.chat import ChatTool
 from tools.models import ToolOutput
 from tools.shared.exceptions import ToolExecutionError
 
-GUARD_VERSION = "1.1.0"
+GUARD_VERSION = "1.2.0"
 SIDECAR_SCHEMA_VERSION = 1
 
 # Fork tools that never call a model: they reply from local logic. An allow-list
@@ -178,7 +190,8 @@ class _Capture:
 
 class _GuardCtx:
     __slots__ = ("run_id", "arguments", "capture", "manifest_path", "strict",
-                 "model", "system_prompt_sha256", "history_files", "lost_files")
+                 "model", "system_prompt_sha256", "history_files", "lost_files",
+                 "calls", "usages", "duration_s")
 
     def __init__(self, run_id, arguments):
         self.run_id = run_id
@@ -190,6 +203,9 @@ class _GuardCtx:
         self.system_prompt_sha256 = None
         self.history_files = []
         self.lost_files = []
+        self.calls = 0          # model calls made (the fork retries empty answers)
+        self.usages = []        # what each answer says it consumed
+        self.duration_s = 0.0
 
 
 def _sha256_text(text):
@@ -358,7 +374,10 @@ def append_sidecar(state, entry):
 
 
 def _sidecar_base(ctx):
-    return {"run_id": ctx.run_id, "model": ctx.model}
+    base = {"run_id": ctx.run_id, "model": ctx.model}
+    if ctx.calls:  # whatever happened next, this may have been billed
+        base.update(usage=_usage_totals(ctx), duration_s=round(ctx.duration_s, 2))
+    return base
 
 
 def _failure_dicts(failures):
@@ -373,6 +392,91 @@ def _reject_cause(message, failures):
             "failures_total": len(failures),
             "failures": [{k: str(v)[:REJECT_MAX_TEXT] for k, v in f.items()}
                          for f in _failure_dicts(failures[:REJECT_MAX_FAILURES])]}
+
+
+# --- spending -----------------------------------------------------------------
+
+def read_caps():
+    """``(max_tokens, max_usd)`` per call; None = no ceiling. Raises ValueError:
+    a mistyped ceiling must not end up meaning "no ceiling"."""
+    caps = []
+    for name in ("PAL_GUARD_MAX_TOKENS", "PAL_GUARD_MAX_USD"):
+        raw = (os.environ.get(name) or "").strip() or "0"
+        try:
+            value = float(raw)
+        except ValueError:
+            value = -1.0
+        if not 0 <= value < float("inf"):
+            raise ValueError(f"{name}={raw!r} is not a number >= 0 (0 = no ceiling)")
+        caps.append(value or None)
+    max_tokens, max_usd = caps
+    return max_tokens and int(max_tokens), max_usd
+
+
+def _read_usage(response):
+    """What one answer says it consumed. Never raises: this runs after the send,
+    where a failure here would hide an answer that has already been paid for."""
+    try:
+        usage = response.usage
+        raw = usage.model_dump() if hasattr(usage, "model_dump") else dict(usage or {})
+        details = (raw.get("completion_tokens_details")
+                   or raw.get("output_tokens_details") or {})
+        return {
+            # second name: the Responses API
+            "input_tokens": raw.get("prompt_tokens", raw.get("input_tokens")),
+            "output_tokens": raw.get("completion_tokens", raw.get("output_tokens")),
+            "reasoning_tokens": details.get("reasoning_tokens"),
+            "cost_usd": raw.get("cost"),
+            "byok": bool(raw.get("is_byok")),
+        }
+    except Exception as exc:
+        print(f"[pal-guard] usage not readable: {type(exc).__name__}", file=sys.stderr)
+        return {}
+
+
+def _usage_totals(ctx):
+    """Totals over every model call of the run. A figure is None as soon as one
+    call did not report it: an unknown cost must not look like a small one."""
+    totals = {"model_calls": ctx.calls}
+    for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cost_usd"):
+        values = [u.get(key) for u in ctx.usages]
+        complete = len(values) >= ctx.calls and None not in values
+        totals[key] = sum(values) if complete else None
+    if any(u.get("byok") for u in ctx.usages):
+        totals["byok"] = True  # the provider bills the user's own key separately
+    return totals
+
+
+def install_usage_hook():
+    """Keep each answer's usage, cost included: the fork reads the token counts in
+    ``_extract_usage`` and drops the cost. Idempotent."""
+    cls = OpenAICompatibleProvider
+    if getattr(cls, "_pal_guard_usage_hook", False):
+        return
+    original = cls._extract_usage
+
+    def recording_extract_usage(provider_self, response):
+        ctx = guard_ctx.get(None)
+        if ctx is not None:
+            ctx.usages.append(_read_usage(response))
+        return original(provider_self, response)
+
+    cls._extract_usage = recording_extract_usage
+    cls._pal_guard_usage_hook = True
+
+
+def _cut_answer_at_ceiling(provider_self, ctx, kwargs, max_usd, price, input_tokens):
+    """The check before sending only guesses how long the answer will be. If the
+    model's longest answer would break the ceiling, ask for a shorter maximum.
+    (The fork does not forward it for models without temperature.)"""
+    if not max_usd or not price or not price["output"]:
+        return
+    left = max_usd - input_tokens / 1e6 * price["input"]
+    affordable = max(1, int(left / price["output"] * 1e6))
+    longest = getattr(provider_self.get_capabilities(ctx.model),
+                      "max_output_tokens", None)
+    if not longest or affordable < longest:
+        kwargs["max_output_tokens"] = affordable
 
 
 # --- generate_content funnel guard -------------------------------------------
@@ -400,10 +504,20 @@ def install_generate_content_guard():
             raise UnauditedSendError(message)
         prompt = kwargs.get("prompt", args[0] if args else "")
         system_prompt = kwargs.get("system_prompt")
-        ctx.model = kwargs.get("model_name")
+        # canonical slug, not the alias the caller typed: prices go by slug
+        ctx.model = provider_self._resolve_model_name(kwargs.get("model_name"))
         extra_fields = _compute_derived(ctx, prompt, system_prompt)
+        max_tokens, max_usd = read_caps()
+        if max_usd:
+            # the fork repeats a call whose answer came back empty, and both are
+            # billed. Never 0: to run_check that means "no ceiling".
+            spent = sum(u.get("cost_usd") or 0 for u in ctx.usages)
+            max_usd = max(max_usd - spent, 1e-9)
+        token_texts = [prompt or "", system_prompt or ""]
+        price = pal_prices.lookup(ctx.model, state_dir(),
+                                  sum(est_tokens(t) for t in token_texts))
         try:
-            exit_code, _entry, failures, _out = run_check(
+            exit_code, entry, failures, _out = run_check(
                 ledger_mode=True,
                 run_id=ctx.run_id,
                 payload_entries=_build_payload_entries(ctx),
@@ -416,6 +530,10 @@ def install_generate_content_guard():
                 mcp_paths=sorted(set(ctx.capture.processed) | set(ctx.history_files)),
                 coverage_extra=ctx.history_files,
                 extra_entry_fields=extra_fields,
+                max_tokens=max_tokens,
+                max_usd=max_usd,
+                price=price,
+                token_texts=token_texts,
                 state=state_dir(),
             )
         except (UsageInputError, LedgerWriteError) as exc:
@@ -426,8 +544,15 @@ def install_generate_content_guard():
             # coverage_fail_hard=True the missing_from_payload paths are
             # already failures in the ledgered entry (verdict hard_fail)
             raise GuardReject("pre-send check HARD-FAIL", failures=failures)
+        _cut_answer_at_ceiling(provider_self, ctx, kwargs, max_usd, price[0],
+                               entry["est_tokens"])
         original_called_var.set(True)
-        return original(provider_self, *args, **kwargs)
+        ctx.calls += 1
+        started = time.monotonic()
+        try:
+            return original(provider_self, *args, **kwargs)
+        finally:
+            ctx.duration_s += time.monotonic() - started
 
     cls.generate_content = guarded_generate_content
     cls._pal_guard_wrapped = True
@@ -501,6 +626,19 @@ def install_http_hook():
 
     cls.client = property(guarded_client)
     cls._pal_guard_http_hook = True
+
+
+# --- secret scanner -----------------------------------------------------------
+
+def ensure_scanner():
+    """First send on this machine: fetch the pinned gitleaks (sha256-checked). If
+    that fails, the scan itself blocks the send and says why."""
+    if os.path.exists(pal_secret_scan.binary_path()):
+        return
+    try:
+        pal_secret_scan.install()
+    except (pal_secret_scan.ScannerError, OSError) as exc:
+        print(f"[pal-guard] secret scanner not installed: {exc}", file=sys.stderr)
 
 
 # --- guarded chat tool --------------------------------------------------------
@@ -585,16 +723,20 @@ def build_guarded_chat_tool(ChatTool, ToolOutput, ToolExecutionError, TextConten
                 if os.path.exists(candidate):
                     ctx.manifest_path = candidate
             if ctx.strict and files and ctx.manifest_path is None:
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "pal_plan_manifest.py")
                 detail = (
                     "STRICT guard: a call with absolute_file_paths must start "
                     "line 1 of the prompt with '[guard-session: <slug>]' and "
-                    "state/manifests/<slug>.json must exist (create it with "
-                    "pal_plan_manifest.py --file <plan> --slug <slug>). "
+                    "state/manifests/<slug>.json must exist. Create it with: "
+                    f"python3 \"{script}\" --file <file> [--file ...] "
+                    f"--slug <slug> --state \"{os.path.abspath(state_dir())}\". "
                     "Without a manifest the plan-bundle coverage check cannot "
                     "run. Set PAL_GUARD_STRICT=0 only as a documented opt-out."
                 )
                 raise GuardReject(detail, failures=[
                     ("manifest", "prompt", "strict-manifest-required", detail)])
+            ensure_scanner()
 
         def _guard_reject_error(self, ctx, exc):
             failures = _failure_dicts(exc.failures)
@@ -603,9 +745,9 @@ def build_guarded_chat_tool(ChatTool, ToolOutput, ToolExecutionError, TextConten
                 "Nothing was transmitted. Fix the finding (secret, scanner, "
                 "blacklist, budget, manifest/slug, plan content, coverage or "
                 "thread rule) and retry; "
-                "every attempt is recorded in "
-                "state/pal_guard_responses.jsonl (and in "
-                "state/pal_send_ledger.jsonl when the send reached the audit)."
+                "every attempt is recorded in pal_guard_responses.jsonl (and in "
+                "pal_send_ledger.jsonl when the send reached the audit), in "
+                f"{os.path.abspath(state_dir())}."
             )
             output = ToolOutput(
                 status="error",
@@ -671,12 +813,10 @@ def drop_unaudited_provider_keys():
 # --- pins verification + heartbeat -------------------------------------------
 
 def verify_pins(state=None):
-    """Recompute pins and compare with state/guard_pins.json. Abort on drift."""
-    if state is None:
-        state = state_dir()
-    path = os.path.join(state, "guard_pins.json")
+    """Recompute pins and compare with the signature in force. Abort on drift."""
+    path = pal_guard_pins.active_pins_file(state)
     if not os.path.exists(path):
-        print("[pal-guard] state/guard_pins.json not found — run: "
+        print(f"[pal-guard] no signed pins: {path} not found — run: "
               "python scripts/pal_guard_pins.py --update", file=sys.stderr)
         sys.exit(2)
     with open(path, encoding="utf-8") as fh:
@@ -689,9 +829,9 @@ def verify_pins(state=None):
             print(f"[pal-guard] PIN MISMATCH {key}:\n"
                   f"  pinned : {pinned}\n"
                   f"  current: {now}", file=sys.stderr)
-        print("[pal-guard] fork or registry drifted from the pins — refusing "
-              "to serve. Re-pin only after review: pal_guard_pins.py --update",
-              file=sys.stderr)
+        print(f"[pal-guard] fork or registry drifted from the pins in {path} — "
+              "refusing to serve. Re-pin only after review: "
+              "pal_guard_pins.py --update", file=sys.stderr)
         sys.exit(1)
 
 
@@ -699,7 +839,7 @@ def write_heartbeat(state=None):
     if state is None:
         state = state_dir()
     try:
-        with open(os.path.join(state, "guard_pins.json"), "rb") as fh:
+        with open(pal_guard_pins.active_pins_file(), "rb") as fh:
             pins_sha = hashlib.sha256(fh.read()).hexdigest()
     except OSError:
         pins_sha = None
@@ -781,12 +921,18 @@ def main():
         print("[pal-guard] DISABLED_TOOLS contains 'chat' — a disabled tool "
               "cannot be audited; refusing to start.", file=sys.stderr)
         return 1
+    try:
+        read_caps()
+    except ValueError as exc:
+        print(f"[pal-guard] {exc} — refusing to start.", file=sys.stderr)
+        return 1
     pal_server.TOOLS["chat"] = GuardedChatTool()
     blocked = block_unaudited_tools(pal_server.TOOLS)
     logger.info("Tools blocked by the guard (they send unaudited): %s", blocked)
     drop_unaudited_provider_keys()
     pal_server.configure_providers()
     install_generate_content_guard()
+    install_usage_hook()
     install_http_hook()
     verify_pins()
     write_heartbeat()

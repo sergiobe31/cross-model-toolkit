@@ -1,12 +1,19 @@
 {
   "name": "cross-model-toolkit",
-  "description": "Cross-model collaboration: a second model via the PAL MCP (any OpenRouter model; GLM-5.2 by default) + /interceptor (idea→prompt) + /debate (adversarial chamber, tri-valued verdict) + pre-send secrets guard, with claim-by-claim adjudication.",
-  "version": "1.7.0",
+  "description": "Cross-model collaboration: a second model via the PAL MCP (any OpenRouter model; GLM-5.2 by default) behind a guard that checks every send for secrets, caps its cost and records what it really cost + /interceptor (idea→prompt) + /debate (adversarial chamber, tri-valued verdict) + /spend, with claim-by-claim adjudication.",
+  "version": "2.0.0",
   "author": {
     "name": "Sergio"
   },
   "license": "MIT",
-  "keywords": ["mcp", "glm", "cross-model", "interceptor", "debate", "openrouter"],
+  "keywords": [
+    "mcp",
+    "glm",
+    "cross-model",
+    "interceptor",
+    "debate",
+    "openrouter"
+  ],
   "userConfig": {
     "openrouter_api_key": {
       "type": "string",
@@ -14,6 +21,20 @@
       "description": "Your OpenRouter API key — powers the GLM-5.2 second model via the PAL MCP server. Get one at openrouter.ai. Stored in your system keychain, never in the repo.",
       "sensitive": true,
       "required": true
+    },
+    "max_usd_per_call": {
+      "type": "number",
+      "title": "Max. cost per call (USD)",
+      "description": "A call estimated above this is not sent, and long answers are cut to fit it where the model allows. 0 = no ceiling.",
+      "default": 1,
+      "min": 0
+    },
+    "max_tokens_per_call": {
+      "type": "number",
+      "title": "Max. tokens sent per call",
+      "description": "A prompt (with its files) estimated above this is not sent. 0 = no ceiling.",
+      "default": 0,
+      "min": 0
     }
   }
 }

@@ -5,14 +5,20 @@
       "args": [
         "--from",
         "git+https://github.com/sergiobe31/pal-mcp-server.git@e4ffd3609b56882510ccdca27883eea15d85b68a",
-        "pal-mcp-server"
+        "python",
+        "${CLAUDE_PLUGIN_ROOT}/scripts/pal_guarded_server.py"
       ],
       "env": {
         "OPENROUTER_API_KEY": "${user_config.openrouter_api_key}",
         "OPENROUTER_MODELS_CONFIG_PATH": "${CLAUDE_PLUGIN_ROOT}/config/pal_openrouter_models.json",
         "DEFAULT_MODEL": "auto",
         "DISABLED_TOOLS": "clink",
-        "LOG_LEVEL": "INFO"
+        "LOG_LEVEL": "INFO",
+        "PAL_FORK_COMMIT": "e4ffd3609b56882510ccdca27883eea15d85b68a",
+        "PAL_STATE_DIR": "${CLAUDE_PLUGIN_DATA}",
+        "PAL_GUARD_STRICT": "${PAL_GUARD_STRICT:-0}",
+        "PAL_GUARD_MAX_USD": "${user_config.max_usd_per_call}",
+        "PAL_GUARD_MAX_TOKENS": "${user_config.max_tokens_per_call}"
       }
     }
   }

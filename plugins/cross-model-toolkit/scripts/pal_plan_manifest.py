@@ -11,13 +11,16 @@ invariant to the order of the --file arguments. Two distinct paths that
 canonize to the same realpath are a usage error.
 
 Usage:
-  pal_plan_manifest.py --file PATH [--file PATH ...] --out PATH [--slug SLUG]
+  pal_plan_manifest.py --file PATH [--file PATH ...] [--out PATH]
+                       [--slug SLUG [--state DIR]]      (--out, --slug or both)
 
 ``--slug SLUG`` additionally writes the manifest ATOMICALLY (tmp + rename) to
 ``state/manifests/<slug>.json`` — the location the guarded PAL server looks
-up for STRICT plan-bundle enforcement (one manifest per debate/plan).
+up for STRICT plan-bundle enforcement (one manifest per debate/plan). ``--state``
+is the guard's state folder when it is not <plugin>/state; the guard's own reject
+message prints the full command.
 
-Exit codes: 0 = OK, 2 = usage/config error (missing --file, unreadable
+Exit codes: 0 = OK, 2 = usage/config error (missing --file or destination, unreadable
 file, unwritable --out, duplicate canonical path, invalid slug).
 """
 
@@ -67,13 +70,15 @@ def main(argv=None):
     ap.add_argument("--slug",
                     help="also write the manifest atomically to "
                          "state/manifests/<slug>.json (STRICT guard lookup)")
+    ap.add_argument("--state", help="guard state dir for --slug (default: "
+                    "PAL_STATE_DIR or <plugin>/state)")
     args = ap.parse_args(argv)
 
     if not args.file:
         print("[pal-plan-manifest] nothing to hash (pass --file)", file=sys.stderr)
         return 2
-    if not args.out:
-        print("[pal-plan-manifest] --out is required", file=sys.stderr)
+    if not args.out and args.slug is None:
+        print("[pal-plan-manifest] --out is required (or --slug)", file=sys.stderr)
         return 2
     if args.slug is not None and (not SLUG_RE.match(args.slug)
                                   or args.slug in (".", "..")):
@@ -103,18 +108,19 @@ def main(argv=None):
         "files": [{"path": p, "sha256": d} for _, p, d in ordered],
         "aggregate_sha256": aggregate,
     }
-    try:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(manifest, fh, indent=2)
-            fh.write("\n")
-    except OSError as exc:
-        print(f"[pal-plan-manifest] cannot write {args.out}: {exc}", file=sys.stderr)
-        return 2
+    if args.out:
+        try:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh, indent=2)
+                fh.write("\n")
+        except OSError as exc:
+            print(f"[pal-plan-manifest] cannot write {args.out}: {exc}", file=sys.stderr)
+            return 2
 
     print(f"[pal-plan-manifest] aggregate: {aggregate} ({len(entries)} file(s))")
     if args.slug:
         dest = write_manifest_atomic(manifest,
-                                     os.path.join(_state_dir(), "manifests"),
+                                     os.path.join(args.state or _state_dir(), "manifests"),
                                      args.slug)
         print(f"[pal-plan-manifest] slug {args.slug} -> {dest}")
     return 0
