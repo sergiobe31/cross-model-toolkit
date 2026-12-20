@@ -109,8 +109,8 @@ in. Otherwise state your assumptions in the diagnosis.
   `references/pal-call-conventions.md`: `mcp__pal__chat`, session model or default `z-ai/glm-5.2`,
   `thinking_mode: high`, files via `absolute_file_paths`) to either **(a) draft** the prompt or
   **(b) red-team** Claude's draft (hunt for missing constraints, ambiguities, failure
-  modes). For a quick one-shot red-team when the full loop is overkill, `mcp__pal__challenge` is a
-  documented shortcut (same file). Then **adjudicate** the output per the shared **Adjudication
+  modes). `mcp__pal__challenge` is not a substitute: it never calls a second model, it only
+  hands your text back for self-review (same file). Then **adjudicate** the output per the shared **Adjudication
   Protocol** (`references/adjudication-protocol.md`, at the plugin root): tag each claim **REAL** /
   **SMELL** / **FALSE-POSITIVE** / **HALLUCINATION** against the real project (file:line / the project
   map), drop what the second model invented, keep the verified improvements. Verification cuts both

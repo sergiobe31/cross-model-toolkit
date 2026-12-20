@@ -1,0 +1,29 @@
+# Secret-scan rules for PAL hand-offs: the full gitleaks rule set, plus what it
+# does not know. Read by scripts/pal_secret_scan.py; its sha256 is a guard pin,
+# so re-sign the pins after editing (pal_guard_pins.py --update).
+title = "cross-model-toolkit PAL pre-send scan"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "openrouter-key"
+description = "OpenRouter API key (gitleaks has no rule for it)"
+regex = '''sk-or-v1-[0-9a-f]{32,}'''
+keywords = ["sk-or-"]
+
+[[rules]]
+id = "openai-key-loose"
+description = "OpenAI project/service/admin key, without requiring gitleaks' exact length"
+regex = '''\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}'''
+keywords = ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+
+# firm_key / prop_key hold account *identifiers* in Sergio's trading projects
+# (short snake_case words), not credentials. The value shape is part of the
+# exception: anything longer or opaque assigned to those names still trips.
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "short snake_case identifiers in firm_key / prop_key"
+regexTarget = "match"
+regexes = ['''(?i)\b(?:firm|prop)_key\s*=\s*["'][a-z][a-z0-9]{0,11}(?:_[a-z0-9]{1,11}){1,3}["']''']

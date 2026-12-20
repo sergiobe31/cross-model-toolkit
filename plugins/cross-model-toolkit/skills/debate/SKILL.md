@@ -164,7 +164,7 @@ Deliver a verdict that is stronger than either opening position: what survived, 
 **conceded**, the decisive evidence, and the open dissents. Make the recommendation explicit.
 For decisions better served by a multi-model vote than a single adversary, consider
 `mcp__pal__consensus` as the synthesis engine (see `references/pal-call-conventions.md`) — its
-output is adjudicated like any other.
+output is adjudicated like any other. Guard-server projects block it: ask each model with `chat`.
 
 ## Guards
 - Advisory-only (informs, doesn't execute).

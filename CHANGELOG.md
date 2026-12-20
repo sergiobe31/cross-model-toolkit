@@ -4,14 +4,39 @@ All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the `version` field of
 `plugins/cross-model-toolkit/.claude-plugin/plugin.json`. Dates from git history.
 
-## [Unreleased]
+## [1.7.0] — 2026-12-20
+
+Closes the gaps found in a review of what leaves the machine towards other models.
+
+**After updating:** run `python3 <plugin-root>/scripts/pal_secret_scan.py --install` (without it every
+send is blocked) and, where the guard server is used, re-sign the pins and reconnect PAL.
+
+### Security
+- **Secret filter backed by gitleaks 8.30.1.** The 10-regex list missed `sk-proj-…`, `AIza…`, `gho_…`,
+  `hf_…`, `sk_live_…`, `OPENAI_API_KEY=…` and `"api_key": "…"`. Chosen over extending the list by hand
+  (caught 0 of 8 providers nobody had listed, gitleaks 7) and over detect-secrets (17 of 28 invented
+  cases, gitleaks plus our two rules 28). The old list stays as a first layer: it catches `sk-` + 32
+  hex, which gitleaks does not. Pinned by sha256, checked before every scan, and fail-closed.
+- **Findings no longer quote the secret.** They used to copy the offending line into the ledger,
+  stdout and the error returned to the agent.
+- **A plan edited after its manifest is now blocked** (`changed-since-manifest`), in the CLI and in the
+  guard. Only paths used to be compared: one past send did carry a file edited after signing. The
+  guard also blocks a declared file whose embedded text is not the file (`embedded-differs`).
+- **Under the guard only `chat` can send.** `consensus`, `codereview` and eight more are removed at
+  startup, and the funnel refuses any unaudited call. Decision: block rather than audit, since the
+  transcripts show no use of them. Native Gemini/DIAL keys are ignored (they bypass the funnel).
 
 ### Added
+- **Every rejected send records why** (`reason` + `failures` in `pal_guard_responses.jsonl`); 54 of the
+  first 70 rejects had left no trace of their cause.
+- **CI runs the tests**, including the guard inside the real pinned PAL fork. It only validated JSON
+  and the registry before.
 - `deepseek/deepseek-v4.1-flash-1214` (2026-12-15; dated snapshot, `deepseek-v4.1-flash-1017` stays): 1M context,
   text+image, reasoning with granular effort (max/high/low/none), all capability flags on; verified against OpenRouter
   `/api/v1/models`. Now **13** models are flagged `supports_extended_thinking`. Guard pins re-signed.
 
 ### Changed
+- Docs: `challenge` never calls a second model (it was described as a one-shot red-team).
 - `config/pal_price_table.json` re-verified against OpenRouter on 2026-12-15 (prices had dropped since 2026-09-17)
   and extended with `deepseek/deepseek-v4.1-flash-1214` and `z-ai/glm-5.3-flash`.
 

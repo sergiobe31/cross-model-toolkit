@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # full history: test_pal_ledger compares against an old commit via
+          # `git show` and silently skips itself on a shallow clone
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -25,3 +29,22 @@ jobs:
 
       - name: Generated registry is up to date
         run: python plugins/cross-model-toolkit/scripts/build_registry.py --check
+
+      - name: Install the pinned secret scanner
+        run: python plugins/cross-model-toolkit/scripts/pal_secret_scan.py --install
+
+      - name: Run the test suite
+        run: |
+          python -m pip install --quiet "pytest==9.1.1" "uv==0.9.18"
+          python -m pytest plugins/cross-model-toolkit/tests -q -rs
+
+      # The suite above stubs the PAL fork; this runs the guard inside the real
+      # pinned one, with a fake HTTP transport (no key, no model is called).
+      - name: Run the guard against the real PAL fork
+        env:
+          PAL_GUARD_INTEGRATION: "1"
+        run: >
+          uv run --no-project --python 3.12
+          --with "git+https://github.com/sergiobe31/pal-mcp-server.git@e4ffd3609b56882510ccdca27883eea15d85b68a"
+          --with "pytest==9.1.1"
+          python -m pytest plugins/cross-model-toolkit/tests/test_pal_guard_integration.py -q

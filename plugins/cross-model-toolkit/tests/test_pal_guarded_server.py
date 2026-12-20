@@ -42,6 +42,8 @@ import types
 
 import pytest
 
+import fake_secrets
+
 SCRIPTS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 
@@ -679,12 +681,14 @@ def test_branch_c_intool_reconstruction_audits_composed_prompt(tmp_path, monkeyp
 
 # --- 2) capture: per-file sha from the blob, no re-read (D3/F2) -------------
 
-def test_per_file_sha_comes_from_blob_not_disk(tmp_path):
+def test_per_file_sha_comes_from_blob_not_disk(tmp_path, monkeypatch):
+    # without a manifest: with one, a file that can no longer be compared
+    # blocks the send (test_file_gone_mid_send_blocks_when_declared)
+    monkeypatch.setenv("PAL_GUARD_STRICT", "0")
     f1 = make_file(tmp_path, "gone.py", "content that will vanish")
     base_tool.DELETE_AFTER_READ = [f1]
-    make_manifest(tmp_path, "sess-del", [f1])
     tool = new_tool()
-    args = {"prompt": "[guard-session: sess-del]\nread this",
+    args = {"prompt": "read this",
             "absolute_file_paths": [f1],
             "working_directory_absolute_path": str(tmp_path)}
     asyncio.run(tool.execute(args))
@@ -1152,6 +1156,124 @@ def test_parse_history_files_requires_leading_continuation_marker(tmp_path):
     assert guard._parse_history_files("") == []
 
 
+# --- plan content: what is sent must be what the manifest signed --------------
+
+def _send_declared(tmp_path, path):
+    tool = new_tool()
+    args = {"prompt": "[guard-session: plan]\nreview",
+            "absolute_file_paths": [path],
+            "working_directory_absolute_path": str(tmp_path)}
+    with pytest.raises(ToolExecutionError):
+        asyncio.run(tool.execute(args))
+    assert tool.provider.calls == []  # nothing left the machine
+    (entry,) = ledger_entries(tmp_path)
+    assert entry["verdict"] == "hard_fail"
+    (failure,) = entry["failures"]
+    assert failure["where"] == os.path.realpath(path)
+    return failure["label"]
+
+
+def test_plan_edited_after_the_manifest_is_blocked(tmp_path):
+    plan = make_file(tmp_path, "plan.md", "# plan v1\n")
+    make_manifest(tmp_path, "plan", [plan])
+    make_file(tmp_path, "plan.md", "# plan v2\n")
+    assert _send_declared(tmp_path, plan) == "changed-since-manifest"
+
+
+def test_file_gone_mid_send_blocks_when_declared(tmp_path):
+    plan = make_file(tmp_path, "plan.md", "# plan\n")
+    make_manifest(tmp_path, "plan", [plan])
+    base_tool.DELETE_AFTER_READ = [plan]
+    assert _send_declared(tmp_path, plan) == "unreadable"
+
+
+def test_embedded_text_that_is_not_the_file_is_blocked(tmp_path, monkeypatch):
+    # disk == manifest, but the fork embedded something else (truncation)
+    plan = make_file(tmp_path, "plan.md", "linea 1\nlinea 2\n")
+    make_manifest(tmp_path, "plan", [plan])
+    real = BaseTool._prepare_file_content_for_prompt
+
+    def truncating(self, *a, **k):
+        blob, processed = real(self, *a, **k)
+        return blob.replace("linea 2\n", ""), processed
+
+    monkeypatch.setattr(BaseTool, "_prepare_file_content_for_prompt", truncating)
+    assert _send_declared(tmp_path, plan) == "embedded-differs"
+
+
+# --- sidecar: every reject says why --------------------------------------------
+
+@pytest.mark.parametrize("arguments, label", [
+    ({"prompt": "no slug", "absolute_file_paths": ["/x/a.py"]},
+     "strict-manifest-required"),
+    ({"prompt": "hi", "absolute_file_paths": ["/x/a.py"], "continuation_id": "t"},
+     "continuation-with-files"),
+    ({"prompt": "late\n[guard-session: x]"}, "ambiguous-marker"),
+])
+def test_preflight_reject_cause_reaches_the_sidecar(tmp_path, arguments, label):
+    with pytest.raises(ToolExecutionError):
+        asyncio.run(new_tool().execute(arguments))
+    # these never reach the ledger: the sidecar is their only trace
+    assert not (tmp_path / "state" / "pal_send_ledger.jsonl").exists()
+    (sc,) = sidecar_entries(tmp_path)
+    assert sc["phase"] == "guard_reject"
+    assert sc["reason"]
+    assert [f["label"] for f in sc["failures"]] == [label]
+
+
+def test_ledger_failure_cause_reaches_the_sidecar(tmp_path, monkeypatch):
+    monkeypatch.setattr(pre_check, "LEDGER_MAX_LINE_BYTES", 10)
+    with pytest.raises(ToolExecutionError):
+        asyncio.run(new_tool().execute({"prompt": "hi"}))
+    (sc,) = sidecar_entries(tmp_path)
+    assert "ledger line exceeds" in sc["reason"]
+
+
+def test_secret_reject_records_the_type_but_not_the_value(tmp_path):
+    with pytest.raises(ToolExecutionError) as excinfo:
+        asyncio.run(new_tool().execute({"prompt": "mira\n" + fake_secrets.GITHUB_PAT}))
+    (sc,) = sidecar_entries(tmp_path)
+    assert {f["label"] for f in sc["failures"]} == {"github-token"}
+    assert fake_secrets.GITHUB_PAT not in json.dumps(sc)
+    assert fake_secrets.GITHUB_PAT not in excinfo.value.payload
+
+
+# --- only chat may send ----------------------------------------------------------
+
+def test_a_send_without_guard_context_is_refused_and_recorded(tmp_path):
+    provider = OpenAICompatibleProvider()
+    with pytest.raises(guard.UnauditedSendError):
+        provider.generate_content(prompt="from codereview", model_name="m")
+    assert provider.calls == []
+    (sc,) = sidecar_entries(tmp_path)
+    assert (sc["phase"], sc["model"]) == ("guard_reject", "m")
+    assert [f["label"] for f in sc["failures"]] == ["unaudited-send"]
+
+
+def test_main_serves_only_audited_or_local_tools(tmp_path, monkeypatch):
+    seen = {}
+
+    async def serve():
+        pass
+
+    def configure():
+        seen["keys"] = [k for k in guard.UNAUDITED_PROVIDER_KEYS if k in os.environ]
+
+    registry = {name: object() for name in (
+        "chat", "codereview", "consensus", "challenge", "listmodels",
+        "added-by-the-fork-tomorrow")}
+    monkeypatch.setattr(server_stub, "TOOLS", registry)
+    monkeypatch.setattr(server_stub, "configure_providers", configure)
+    monkeypatch.setattr(guard, "verify_pins", lambda: None)
+    monkeypatch.setattr(guard, "_guarded_main", serve)
+    for key in guard.UNAUDITED_PROVIDER_KEYS:
+        monkeypatch.setenv(key, "invented")
+    assert guard.main() == 0
+    assert set(registry) == {"chat", "challenge", "listmodels"}
+    assert isinstance(registry["chat"], guard.GuardedChatTool)
+    assert seen["keys"] == []  # gone before the providers are configured
+
+
 # --- 9) pins + heartbeat + DISABLED_TOOLS ------------------------------------
 
 def _make_fork_tree(tmp_path):
@@ -1199,6 +1321,20 @@ def test_pins_detect_registry_drift(tmp_path, monkeypatch):
     state = tmp_path / "state"
     guard_pins.update(str(state))
     registry.write_text('{"models": {"new": {}}}')  # drift
+    with pytest.raises(SystemExit) as e:
+        guard.verify_pins(str(state))
+    assert e.value.code == 1
+
+
+def test_pins_detect_loosened_secret_rules(tmp_path, monkeypatch):
+    fork = _make_fork_tree(tmp_path)
+    monkeypatch.setattr(server_stub, "__file__", str(fork / "server.py"))
+    rules = tmp_path / "rules.toml"
+    rules.write_text("[extend]\nuseDefault = true\n")
+    monkeypatch.setattr(guard_pins.pal_secret_scan, "CONFIG_PATH", str(rules))
+    state = tmp_path / "state"
+    guard_pins.update(str(state))
+    rules.write_text("")  # no rules at all
     with pytest.raises(SystemExit) as e:
         guard.verify_pins(str(state))
     assert e.value.code == 1

@@ -12,6 +12,8 @@ Pins recorded:
   locale / default_model / disabled_tools / max_conversation_turns /
   conversation_timeout_hours   the env/config values the fork reads at import
   fork_commit            commit sha of the uv git checkout (or PAL_FORK_COMMIT)
+  secret_scan_config_sha256   sha256 of the gitleaks rules (an edit there can
+                         silence the scan; the binary is pinned in code)
   fork_modules_sha256    digest over the fork modules the guard relies on
                          (relative paths sorted + contents), located via
                          ``server.__file__``
@@ -26,6 +28,8 @@ import hashlib
 import json
 import os
 import sys
+
+import pal_secret_scan
 
 # Fork modules the guard's design depends on (plus the __init__ files of their
 # packages, so a package-level change is also caught). Paths relative to the
@@ -110,8 +114,11 @@ def compute_pins():
     import server  # noqa: F401  (ensures the fork is importable; path source)
     with open(registry_path(), "rb") as fh:
         registry_sha = hashlib.sha256(fh.read()).hexdigest()
+    with open(pal_secret_scan.CONFIG_PATH, "rb") as fh:
+        scan_config_sha = hashlib.sha256(fh.read()).hexdigest()
     return {
         "registry_sha256": registry_sha,
+        "secret_scan_config_sha256": scan_config_sha,
         "locale": os.environ.get("LOCALE", "") or "",
         "default_model": os.environ.get("DEFAULT_MODEL", "auto") or "auto",
         "disabled_tools": _parse_disabled_tools(),
