@@ -24,5 +24,5 @@ straight from a checkout of the toolkit. A missing folder is not an error. It re
 sends nothing.
 
 Give the total and the per-model figures as printed. These are the amounts OpenRouter reported
-charging, not estimates. If the output says some sends are not included, say so too: their cost is
-unknown, not zero.
+charging, not estimates. The `no cost` column counts sends whose cost was never recorded: say how many
+there are, because their cost is unknown, not zero.

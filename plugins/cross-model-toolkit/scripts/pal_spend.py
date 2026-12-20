@@ -79,13 +79,19 @@ def main(argv=None):
         return 0
 
     rows = summarize(sends)
-    print(f"{'model':<42}{'sends':>6}{'USD':>11}{'tokens in':>12}{'tokens out':>12}{'minutes':>9}")
+    print(f"{'model':<42}{'sends':>6}{'no cost':>9}{'USD':>11}{'tokens in':>12}{'tokens out':>12}{'minutes':>9}")
     for model, r in sorted(rows.items(), key=lambda kv: -kv[1]["cost_usd"]):
-        print(f"{model:<42}{r['sends']:>6}{r['cost_usd']:>11.4f}{r['input']:>12,}"
+        # a model none of whose costs is known must not look free
+        cost = "unknown" if r["unknown"] == r["sends"] else f"{r['cost_usd']:.4f}"
+        print(f"{model:<42}{r['sends']:>6}{r['unknown']:>9}{cost:>11}{r['input']:>12,}"
               f"{r['output']:>12,}{r['seconds'] / 60:>9.1f}")
-    print(f"\nTotal charged by OpenRouter: ${sum(r['cost_usd'] for r in rows.values()):.4f} "
-          f"in {len(sends)} sends")
     unknown = sum(r["unknown"] for r in rows.values())
+    known = len(sends) - unknown
+    if known:
+        print(f"\nTotal charged by OpenRouter: ${sum(r['cost_usd'] for r in rows.values()):.4f} "
+              f"in {known} send(s)")
+    else:
+        print("\nNo send with a known cost yet.")
     if unknown:
         print(f"Not included: {unknown} send(s) whose cost was not recorded (made before "
               "costs were kept, or failed without an answer). See openrouter.ai/activity.")
