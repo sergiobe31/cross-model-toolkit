@@ -92,9 +92,13 @@ python3 <plugin-root>/scripts/pal_pre_send_check.py --payload <files...> --promp
 ```
 
 - Scans the **exact bytes that would leave** (payload files + composed prompt) against a
-  blacklist of filenames (`.env`, keys, credentials, `*secret*`…) and 10 secret regexes
-  (OpenRouter/Anthropic/OpenAI/AWS/GitHub/GitLab/Slack tokens, JWTs, private-key blocks,
-  credential assignments). Prints a token estimate and a cost estimate (input + 2x output
+  blacklist of filenames (`.env`, keys, credentials, `*secret*`…) and for secrets, in two layers:
+  the short in-process regex list and the full **gitleaks** rule set plus
+  `config/pal_gitleaks.toml`. Findings give place and type, **never the value**.
+  gitleaks is a pinned binary, re-verified by sha256 before every scan; if it is missing, altered
+  or fails, the check is a HARD-FAIL (`[scanner]`). Install it once per plugin version:
+  `python3 <plugin-root>/scripts/pal_secret_scan.py --install`. Out of reach: short human
+  passwords in prose and images. Prints a token estimate and a cost estimate (input + 2x output
   allowance) from the committed price table `config/pal_price_table.json`.
 - **Exit 1 = abort pre-send** — do not send, fix the payload. Exit 0 = safe to send.
 - Pass `--max-tokens` / `--max-usd` to enforce a pre-committed dossier/cost ceiling (the
@@ -109,7 +113,9 @@ python3 <plugin-root>/scripts/pal_pre_send_check.py --payload <files...> --promp
   in planning, before the first review round:
   `python3 <plugin-root>/scripts/pal_plan_manifest.py --file <plan.md> [--file ...] --out <manifest.json>`.
   Its `aggregate_sha256` is invariant to the order of `--file` arguments — keep the aggregate
-  line with the plan.
+  line with the plan. Declared files must still have the signed content when they are sent: a
+  plan edited afterwards is a hard fail (`changed-since-manifest`). Review the change, then
+  regenerate the manifest.
 - It is a **script, not a mental grep** — in a headless flow nobody verifies that a mental grep
   ran. The debate and interceptor skills invoke it automatically; so should any future skill
   that hands content to PAL.
@@ -124,7 +130,7 @@ One JSONL line per run in ledger mode, appended to `<plugin-root>/state/pal_send
 size, mtime}]`), `mcp_paths`, `declared_extra`, `plan_manifest` (`{path, sha256}`, null without
 `--plan-manifest`), `exclusions` (`{missing_from_payload, extra_in_payload}` from a canonical-path
 diff against the manifest, null without it), `est_tokens`, `est_cost_usd`, `failures` (all
-findings: blacklist / secret / budget / mcp-path / plan-manifest).
+findings: blacklist / secret / scanner / budget / mcp-path / plan-manifest).
 
 - The state dir is anchored to the script (`<plugin-root>/state`); env `PAL_STATE_DIR` overrides
   it (test hook only).
@@ -167,6 +173,23 @@ fork's dedup bug) is a **hard reject** under the guard, and the ledger entry its
 `verdict:"hard_fail"` (the guard passes `coverage_fail_hard=True` so the block is visible in
 the ledger, not only in the sidecar). `declared_extra` stays ∅.
 
+**Plan content (2026-12-20).** For every file the manifest declares, the guard checks that the
+bytes on disk still have the signed sha256 (`disk_sha256` in the payload entry) and that the text
+about to be sent is exactly that file (`embedded_matches_disk`). The embedded text's own sha256
+cannot be compared: the fork adds line numbers, so the guard replays that transformation. Rejects:
+`changed-since-manifest`, `unreadable`, `no-sha256`, and `embedded-differs` (e.g. the fork swaps
+files over 1 MB for a "FILE TOO LARGE" note and carries on).
+
+**Only `chat` may send (2026-12-20).** At startup the guard removes every tool that could reach a
+model without being audited (`consensus`, `codereview`, `thinkdeep`, `analyze`, `debug`,
+`precommit`, `refactor`, `secaudit`, `testgen`, `clink`). It keeps those that never call one
+(`challenge`, `planner`, `tracer`, `docgen`, `listmodels`, `apilookup`, `version`); a tool the fork
+adds later stays blocked until it is classified in `LOCAL_TOOLS`. As a second lock, the provider
+funnel refuses any send without a guard context. `GEMINI_API_KEY` and `DIAL_API_KEY` are ignored,
+because those providers do not go through the funnel: use their models through OpenRouter.
+Blocked rather than audited because the transcripts show no use of them; to bring one back, audit
+it first.
+
 **STRICT mode.** Default ON in code (`PAL_GUARD_STRICT=0` is the documented opt-out, labelled
 `strict:false` in the ledger). A call with `absolute_file_paths` must open line 1 of the prompt
 with `[guard-session: <slug>]` (the marker anywhere else is ambiguous → reject) and
@@ -184,7 +207,9 @@ audited.
 **Sidecar — `state/pal_guard_responses.jsonl`.** One record per run under the same flock as the
 send ledger: `phase` = `response_ok | guard_reject | pre_send_failed | post_send_failed`,
 `run_id`, `model`, `cause_type` (failure phases), `response_sha256` (response_ok),
-`continuation_id` (response_ok). `post_send_failed` means the httpx request hook fired OR the
+`continuation_id` (response_ok), and for `guard_reject` the cause: `reason`, `failures` (same shape
+as the ledger, first 50) and `failures_total`. Most rejects happen before the audit and never reach
+the ledger, so this is their only trace. `post_send_failed` means the httpx request hook fired OR the
 original provider was invoked (conservative fallback when the hook cannot be installed against
 the real SDK client — assume exposure); anything earlier is `pre_send_failed`. Canonical hash:
 `sha256("\n".join(c.text for c in result))` —
@@ -195,7 +220,7 @@ response is never hidden). Verify a saved response against the sidecar with
 recomputed hash matches the `response_ok` record.
 
 **Pins + heartbeat.** `pal_guard_pins.py --update` signs `state/guard_pins.json` (registry
-sha256, locale/default model/disabled tools/turn limits, `fork_commit`, and
+sha256, secret-scan rules sha256, locale/default model/disabled tools/turn limits, `fork_commit`, and
 `fork_modules_sha256` — a digest over the fork modules the guard relies on, so code drift of the
 checkout is also caught). Startup recomputes and **aborts on any mismatch**; `DISABLED_TOOLS`
 containing `chat` refuses to start; a heartbeat (pid, pins sha, guard version) appends to
@@ -222,9 +247,10 @@ thread must be kept, inline the files in the prompt with their sha256 (watch the
 
 **Residual (declared 2026-09-30, same redaction as project AGENTS.md):** bypassing `.mcp.json`
 to the original server has no mechanical defense (visibility = heartbeat + run_id in the
-deliberation); `challenge`/`consensus` are outside the guard; the channel-local claim holds only
-in CLI mode (the guard audits the effective prompt); server-side truncation inside the fork is
-not detectable by the guard (fork-side diff only).
+deliberation); the channel-local claim holds only in CLI mode (the guard audits the effective
+prompt); images attached to a `chat` call are not inspected; fork-side truncation is only blocked
+for files a manifest declares (for the rest it is recorded as `embedded_matches_disk: false`).
+*(Updated 2026-12-20: `consensus` and the other sending tools are now blocked.)*
 
 **Fase-4 corrections and notes (2026-10-03, from the first live run and the adversarial code
 review):**
@@ -295,13 +321,14 @@ less weight when adjudicated.
 `chat` is the general channel. Two PAL tools cover common one-shot patterns — consider them when a
 full skill loop is overkill:
 
-- **`mcp__pal__challenge`** — one-shot critical scrutiny: wraps your statement in anti-sycophancy
-  instructions (single model, single pass, no loop). Use it for a quick red-team of a claim, a
-  prompt, or a position when an iterative adversarial exchange isn't warranted.
+- **`mcp__pal__challenge`** — **does not call a second model and sends nothing out**: it returns
+  your statement wrapped in anti-sycophancy instructions, for the calling agent to re-examine it.
+  A cheap self-check, not a cross-model opinion (corrected 2026-12-20).
 - **`mcp__pal__consensus`** — multi-model synthesis: queries several models in parallel (one round;
   each model+stance pair unique — for/against/neutral) and synthesizes. Use it when a decision
   benefits from a *vote* across models rather than a single iterative adversary. It is NOT an
-  iterative debate.
+  iterative debate. **Not available under the guard server** (it would send unaudited): ask each
+  model with `chat` instead.
 
 **These tools do not replace adjudication.** Their output is second-model output like any other
 and goes through `references/adjudication-protocol.md` before anything is accepted.

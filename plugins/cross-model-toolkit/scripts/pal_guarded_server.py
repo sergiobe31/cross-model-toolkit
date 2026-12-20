@@ -53,10 +53,21 @@ for ``GuardedChatTool``. Architecture (plan v2, deliberation 2026-09-30):
   relies on are sha-pinned; startup recomputes and aborts on drift. A
   heartbeat is appended to ``state/guard_sessions.jsonl``.
 
+- Only ``chat`` may send. Every other fork tool that can reach a model is
+  removed from ``TOOLS`` at startup (``LOCAL_TOOLS`` lists the ones that stay
+  because they never send), and the funnel refuses any call that arrives
+  without a guard context. Native Gemini/DIAL keys are dropped from the
+  environment: those providers do not go through the funnel.
+- Plan-manifest content: for files the manifest declares, the bytes on disk
+  must still have the signed sha256 AND the embedded text must be exactly that
+  file (``embedded_matches``), which also exposes fork-side truncation.
+- Every guard_reject in the sidecar carries its cause (``reason`` +
+  ``failures``); secret findings never include the value.
+
 Residual (declared in the deliberation): bypassing via the original
 ``pal_server.sh`` has no mechanical defense (visibility = heartbeat + run_id);
-challenge/consensus tools are outside the guard this iteration; server-side
-truncation inside the fork is only detectable fork-side.
+images attached to a chat call are not inspected; fork-side truncation of files
+that no manifest declares is recorded (``embedded_matches_disk``) but allowed.
 """
 
 import contextvars
@@ -73,6 +84,7 @@ from pal_pre_send_check import (
     LedgerWriteError,
     UsageInputError,
     canon,
+    embedded_matches,
     gen_run_id,
     parse_file_blocks,
     run_check,
@@ -91,8 +103,19 @@ from tools.chat import ChatTool
 from tools.models import ToolOutput
 from tools.shared.exceptions import ToolExecutionError
 
-GUARD_VERSION = "1.0.0"
+GUARD_VERSION = "1.1.0"
 SIDECAR_SCHEMA_VERSION = 1
+
+# Fork tools that never call a model: they reply from local logic. An allow-list
+# on purpose — a tool the fork adds later is blocked until someone classifies it.
+LOCAL_TOOLS = frozenset({"apilookup", "challenge", "docgen", "listmodels",
+                         "planner", "tracer", "version"})
+
+# Their providers implement generate_content on their own, outside the funnel.
+UNAUDITED_PROVIDER_KEYS = ("GEMINI_API_KEY", "DIAL_API_KEY")
+
+REJECT_MAX_FAILURES = 50
+REJECT_MAX_TEXT = 500
 
 logger = logging.getLogger("pal_guarded_server")
 
@@ -130,6 +153,12 @@ class GuardReject(BaseException):
         super().__init__(message)
         self.message = message
         self.failures = list(failures or [])
+
+
+class UnauditedSendError(RuntimeError):
+    """A tool without guard context tried to reach a model. A plain Exception,
+    unlike GuardReject: nothing converts it for those tools, and a
+    BaseException would take the server down."""
 
 
 class _Capture:
@@ -229,6 +258,15 @@ def _build_payload_entries(ctx):
                 entry["sha256"] = None
                 entry["sha256_source"] = "unreadable"
         try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            entry["disk_sha256"] = hashlib.sha256(raw).hexdigest()
+            entry["embedded_matches_disk"] = embedded_matches(
+                ctx.capture.formatted or "", {path, entry["realpath"]}, raw)
+        except OSError:
+            entry["disk_sha256"] = None
+            entry["embedded_matches_disk"] = False
+        try:
             st = os.stat(path)
             entry.update(inode=st.st_ino, size=st.st_size, mtime=st.st_mtime)
         except OSError:
@@ -323,6 +361,20 @@ def _sidecar_base(ctx):
     return {"run_id": ctx.run_id, "model": ctx.model}
 
 
+def _failure_dicts(failures):
+    return [{"kind": k, "where": w, "label": l, "detail": d}
+            for k, w, l, d in failures]
+
+
+def _reject_cause(message, failures):
+    """Why a send was rejected. Preflight rejects never reach the ledger, so
+    without this the sidecar is the only trace and it says nothing."""
+    return {"reason": message[:REJECT_MAX_TEXT],
+            "failures_total": len(failures),
+            "failures": [{k: str(v)[:REJECT_MAX_TEXT] for k, v in f.items()}
+                         for f in _failure_dicts(failures[:REJECT_MAX_FAILURES])]}
+
+
 # --- generate_content funnel guard -------------------------------------------
 
 def install_generate_content_guard():
@@ -336,9 +388,16 @@ def install_generate_content_guard():
     def guarded_generate_content(provider_self, *args, **kwargs):
         ctx = guard_ctx.get(None)
         if ctx is None:
-            # Other tools (challenge, consensus, listmodels) run unaudited —
-            # declared out of scope for this iteration.
-            return original(provider_self, *args, **kwargs)
+            # Second lock behind block_unaudited_tools(): only GuardedChatTool
+            # sets a context, so nothing else may get through.
+            message = ("PAL guard blocked an unaudited send: only the chat tool "
+                       "may reach a model. Nothing was transmitted.")
+            append_sidecar(state_dir(), {
+                "run_id": gen_run_id(), "model": kwargs.get("model_name"),
+                "phase": "guard_reject",
+                **_reject_cause(message, [("tool", "generate_content",
+                                           "unaudited-send", message)])})
+            raise UnauditedSendError(message)
         prompt = kwargs.get("prompt", args[0] if args else "")
         system_prompt = kwargs.get("system_prompt")
         ctx.model = kwargs.get("model_name")
@@ -462,8 +521,9 @@ def build_guarded_chat_tool(ChatTool, ToolOutput, ToolExecutionError, TextConten
                     self._guard_preflight(ctx)
                     result = await super().execute(arguments)
                 except GuardReject as exc:
-                    append_sidecar(state_dir(), {**_sidecar_base(ctx),
-                                                 "phase": "guard_reject"})
+                    append_sidecar(state_dir(), {
+                        **_sidecar_base(ctx), "phase": "guard_reject",
+                        **_reject_cause(exc.message, exc.failures)})
                     raise self._guard_reject_error(ctx, exc) from exc
                 except Exception as exc:
                     # post_send = the httpx hook fired OR the original provider
@@ -537,12 +597,12 @@ def build_guarded_chat_tool(ChatTool, ToolOutput, ToolExecutionError, TextConten
                     ("manifest", "prompt", "strict-manifest-required", detail)])
 
         def _guard_reject_error(self, ctx, exc):
-            failures = [{"kind": k, "where": w, "label": l, "detail": d}
-                        for k, w, l, d in exc.failures]
+            failures = _failure_dicts(exc.failures)
             remediation = (
                 f"PAL guard rejected this send (run_id={ctx.run_id}): {exc.message}\n"
-                "Nothing was transmitted. Fix the finding (secret, blacklist, "
-                "budget, manifest/slug, coverage or thread rule) and retry; "
+                "Nothing was transmitted. Fix the finding (secret, scanner, "
+                "blacklist, budget, manifest/slug, plan content, coverage or "
+                "thread rule) and retry; "
                 "every attempt is recorded in "
                 "state/pal_guard_responses.jsonl (and in "
                 "state/pal_send_ledger.jsonl when the send reached the audit)."
@@ -587,6 +647,25 @@ def build_guarded_chat_tool(ChatTool, ToolOutput, ToolExecutionError, TextConten
 
 GuardedChatTool = build_guarded_chat_tool(ChatTool, ToolOutput,
                                           ToolExecutionError, TextContent)
+
+
+# --- unaudited paths ----------------------------------------------------------
+
+def block_unaudited_tools(registry):
+    """Remove every tool that could send without being audited. Returns the
+    removed names."""
+    blocked = sorted(set(registry) - LOCAL_TOOLS - {"chat"})
+    for name in blocked:
+        del registry[name]
+    return blocked
+
+
+def drop_unaudited_provider_keys():
+    """Must run before configure_providers(): no key, no provider."""
+    for key in UNAUDITED_PROVIDER_KEYS:
+        if os.environ.pop(key, None):
+            print(f"[pal-guard] ignoring {key}: that provider bypasses the "
+                  "audit; use the model through OpenRouter", file=sys.stderr)
 
 
 # --- pins verification + heartbeat -------------------------------------------
@@ -703,6 +782,9 @@ def main():
               "cannot be audited; refusing to start.", file=sys.stderr)
         return 1
     pal_server.TOOLS["chat"] = GuardedChatTool()
+    blocked = block_unaudited_tools(pal_server.TOOLS)
+    logger.info("Tools blocked by the guard (they send unaudited): %s", blocked)
+    drop_unaudited_provider_keys()
     pal_server.configure_providers()
     install_generate_content_guard()
     install_http_hook()

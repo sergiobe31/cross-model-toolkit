@@ -363,3 +363,56 @@ def test_coverage_fail_hard_turns_missing_from_payload_into_hard_fail(tmp_path):
     assert entry2["verdict"] == "ok"
     assert entry2["exclusions"]["missing_from_payload"] == [os.path.realpath(missing)]
 
+
+# --- plan content vs manifest ---------------------------------------------------
+
+def _manifest_for(tmp_path, path):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"files": [
+        {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}]}))
+    return str(manifest)
+
+
+def test_cli_blocks_a_plan_edited_after_the_manifest(tmp_path):
+    plan = make_payload(tmp_path, name="plan.md", content="v1\n")
+    manifest = _manifest_for(tmp_path, plan)
+    plan.write_text("v2\n")
+    r = run_cli(["--payload", str(plan), "--ledger", "--plan-manifest", manifest],
+                env_extra={"PAL_STATE_DIR": str(tmp_path / "state")})
+    assert r.returncode == 1
+    assert "changed-since-manifest" in r.stdout
+
+
+def test_a_file_carried_by_history_is_compared_too(tmp_path):
+    mod = load_module()
+    plan = make_payload(tmp_path, name="plan.md", content="v1\n")
+    manifest = _manifest_for(tmp_path, plan)
+    plan.write_text("v2\n")
+    _, _, failures, _ = mod.run_check(
+        scan_texts=[], prompt_content="ok\n", ledger_mode=True, run_id="h",
+        state=str(tmp_path / "state"), coverage_extra=[str(plan)],
+        plan_manifest=manifest)
+    assert [f[2] for f in failures] == ["changed-since-manifest"]
+
+
+def test_a_manifest_without_hash_cannot_vouch_for_a_file(tmp_path):
+    mod = load_module()
+    plan = make_payload(tmp_path, name="plan.md")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"files": [{"path": str(plan)}]}))
+    _, _, failures, _ = mod.run_check(
+        payload_paths=[str(plan)], ledger_mode=True, run_id="n",
+        state=str(tmp_path / "state"), plan_manifest=str(manifest))
+    assert [f[2] for f in failures] == ["no-sha256"]
+
+
+def test_embedded_matches_replays_the_forks_numbering():
+    mod = load_module()
+    block = "\n--- BEGIN FILE: p (Last modified: m) ---\n{}\n--- END FILE: p ---\n"
+    blob = block.format("   1│ uno\n   2│ dos\x0c\n   3│ ")
+    # CRLF is why the digest of the embedded text cannot simply be compared: 4
+    # past sends of an untouched file would have been false alarms
+    assert mod.embedded_matches(blob, ["p"], b"uno\r\ndos\x0c\r\n")
+    assert mod.embedded_matches(block.format("uno\n"), ["p"], b"uno\n")
+    assert not mod.embedded_matches(blob, ["p"], b"uno\r\ntres\r\n")
+    assert not mod.embedded_matches(blob, ["otro"], b"uno\r\ndos\x0c\r\n")

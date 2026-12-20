@@ -29,13 +29,16 @@ honest.
 
 | Group | Tools |
 |---|---|
-| Think / decide | `chat` (free-form second opinion), `consensus` (structured for/against), `challenge` (devil's advocate on one claim), `thinkdeep`, `planner` |
+| Think / decide | `chat` (free-form second opinion), `consensus` (structured for/against), `challenge` (no second model: returns your claim wrapped in critical-thinking instructions for Claude itself), `thinkdeep`, `planner` |
 | Code | `codereview`, `precommit`, `secaudit`, `testgen`, `refactor`, `debug`, `tracer`, `docgen`, `analyze` |
 | Util | `listmodels`, `apilookup`, `version` |
 
 PAL's 18th tool, `clink`, is **disabled** (`DISABLED_TOOLS=clink` in `.mcp.json`): it spawns
 external agent CLIs (`claude`, `codex`, `gemini`) with edit/bypass permissions and outside the
-pre-send guard — the second model advises, it never acts on your files.
+pre-send guard — the second model advises, it never acts on your files. Projects that run the
+**guard server** get a shorter menu: `chat` (audited) plus the tools that never call a model
+(`challenge`, `planner`, `tracer`, `docgen`, `listmodels`, `apilookup`, `version`). The rest would
+send without being audited, so the guard removes them.
 
 **2. Two skills** (namespaced under the plugin):
 
@@ -48,9 +51,15 @@ pre-send guard — the second model advises, it never acts on your files.
   amplifies shared bias after round 1).
 
 **3. A pre-send secrets guard** — `scripts/pal_pre_send_check.py` scans the exact bytes that
-would leave the machine (payload files + composed prompt) against a filename blacklist and secret
-regexes, hard-fails before the send, and prints token/cost estimates against a committed price
+would leave the machine (payload files + composed prompt) against a filename blacklist and for
+secrets, hard-fails before the send, and prints token/cost estimates against a committed price
 table. The `debate` and `interceptor` skills invoke it automatically; exit 1 = do not send.
+Secrets are detected by a pinned [gitleaks](https://github.com/gitleaks/gitleaks) binary plus a few
+rules of our own. **Install it once per plugin version** — without it, the check blocks every send:
+
+```
+python3 <plugin-root>/scripts/pal_secret_scan.py --install
+```
 
 ---
 
@@ -185,7 +194,9 @@ cross-model-toolkit/
     ├── references/pal-call-conventions.md     # shared PAL mechanics: division of labor, standard call, pre-send guard, evidence gate, native tools
     ├── skills/{interceptor,debate}/SKILL.md
     ├── scripts/build_registry.py              # registry builder: upstream base @ pinned SHA + overlay (--check for CI, --diff for external copies)
-    ├── scripts/pal_pre_send_check.py          # pre-send secrets guard: filename blacklist + 10 regexes, exit 1 = abort, token/cost estimate
+    ├── scripts/pal_pre_send_check.py          # pre-send secrets guard: filename blacklist + secret scan, exit 1 = abort, token/cost estimate
+    ├── scripts/pal_secret_scan.py            # gitleaks 8.30.1, pinned by sha256: --install / --check, fail-closed
+    ├── config/pal_gitleaks.toml              # secret rules: all of gitleaks' + OpenRouter/OpenAI formats + one exception
     ├── config/pal_registry_overlay.json       # the only hand-edited registry file (12 curated entries + flag overrides)
     ├── config/pal_price_table.json            # dated price source for the guard's cost estimate (warns if >90 days old)
     └── config/pal_openrouter_models.json      # GENERATED registry (27 base + 12 curated, incl. GLM @ 1M); wired by default — 12 models flagged for reasoning

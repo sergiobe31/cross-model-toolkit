@@ -3,8 +3,12 @@
 
 Scans the EXACT bytes that would be sent to an external model via PAL: the
 attached payload files + the composed prompt (file or stdin). Hard-fails (exit 1)
-on a blacklisted filename, a secret-pattern hit, or a pre-committed budget
-exceeded. Prints an estimated token count and cost header.
+on a blacklisted filename, a secret hit, or a pre-committed budget exceeded.
+Prints an estimated token count and cost header.
+
+Secrets are looked for twice: the in-process SECRET_PATTERNS below and the full
+gitleaks rule set (pal_secret_scan.py). If gitleaks is missing or fails, that
+is itself a HARD-FAIL. Findings name the place and the type, never the value.
 
 This is a script, not a mental grep — in headless nobody verifies that a mental
 grep ran. Invoke it from any skill that sends content to PAL (`debate`,
@@ -51,6 +55,8 @@ import re
 import string
 import sys
 
+import pal_secret_scan
+
 # Filenames that must never leave the machine in a PAL hand-off.
 BLACKLIST_NAMES = [
     r"(^|/)\.env(\..*)?$",
@@ -61,7 +67,9 @@ BLACKLIST_NAMES = [
     r".*secret.*", r".*password.*",
 ]
 
-# Secret patterns (value heuristics keep obvious doc examples from tripping).
+# First layer, in-process (value heuristics keep obvious doc examples from
+# tripping). New providers are NOT added here: gitleaks covers them, and what it
+# lacks goes in config/pal_gitleaks.toml.
 SECRET_PATTERNS = [
     ("openrouter-key", r"sk-or-v1-[0-9a-f]{32,}"),
     ("anthropic-key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
@@ -86,6 +94,10 @@ TOKENS_PER_CHAR = 1 / 4.0  # rough estimate; documented as estimate, not exact
 LEDGER_ROTATE_BYTES = 5 * 1024 * 1024
 LEDGER_MAX_LINE_BYTES = 64 * 1024
 
+# Findings travel to the ledger, the sidecar, stdout and the calling agent's
+# transcript: quoting the offending line there would copy the secret around.
+SECRET_DETAIL = "value withheld; look at that line in the source"
+
 
 class UsageInputError(Exception):
     """An input that passed the existence check could not be read at scan time.
@@ -107,7 +119,23 @@ def iter_findings(name: str, text: str):
     for label, pattern in SECRET_PATTERNS:
         for i, line in enumerate(text.splitlines(), 1):
             if re.search(pattern, line):
-                yield ("secret", f"{name}:{i}", label, line.strip()[:120])
+                yield ("secret", f"{name}:{i}", label, SECRET_DETAIL)
+
+
+def secret_findings(texts):
+    """Both layers over (name, text) pairs. A scan that cannot be completed is
+    a failure like any other: blocked, and with its cause on record."""
+    failures = []
+    for name, content in texts:
+        failures.extend(iter_findings(name, content))
+    seen = {where for _, where, _, _ in failures}
+    try:
+        for name, line, rule in pal_secret_scan.scan_texts(texts):
+            if f"{name}:{line}" not in seen:
+                failures.append(("secret", f"{name}:{line}", rule, SECRET_DETAIL))
+    except pal_secret_scan.ScannerError as exc:
+        failures.append(("scanner", "gitleaks", "scan-not-completed", str(exc)))
+    return failures
 
 
 def blacklisted(path: str):
@@ -235,6 +263,64 @@ def parse_file_blocks(blob: str) -> dict:
     return blocks
 
 
+def embedded_matches(blob: str, paths, raw: bytes) -> bool:
+    """True if ``blob`` embeds exactly the file whose bytes are ``raw``.
+
+    A digest of the embedded text cannot be compared with the manifest: the fork
+    decodes, normalizes newlines and prefixes line numbers
+    (utils/file_utils.py:_add_line_numbers). So the transformation is replayed
+    from the raw bytes and the resulting block must be present verbatim.
+    """
+    text = raw.decode("utf-8", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    width = max(len(str(len(lines))), 4)
+    numbered = "\n".join(f"{i:{width}d}│ {line}" for i, line in enumerate(lines, 1))
+    return any(f") ---\n{body}\n--- END FILE: {path} ---" in blob
+               for body in (numbered, text) for path in paths)
+
+
+def manifest_content_failures(manifest_files, entries, history_paths):
+    """Compare what is being sent with what the plan bundle signed.
+
+    ``sha256`` in a manifest is over the raw file bytes: payload entries answer
+    with ``disk_sha256`` (guard mode, where ``sha256`` is of the embedded text)
+    or ``sha256`` (CLI mode). Files carried only by conversation history are
+    hashed from disk. Files that are not being sent are not judged here —
+    coverage already reports them.
+    """
+    by_path = {e["realpath"]: e for e in entries}
+    failures = []
+    for f in manifest_files:
+        path = canon(f["path"])
+        entry = by_path.get(path)
+        if entry is not None:
+            current = entry.get("disk_sha256", entry["sha256"])
+        elif path in history_paths:
+            try:
+                current = sha256_file(path)
+            except OSError:
+                current = None
+        else:
+            continue
+        if not f.get("sha256"):
+            label, detail = "no-sha256", "the manifest has no sha256 for this file"
+        elif current is None:
+            label, detail = "unreadable", "cannot re-read the file to compare it"
+        elif current != f["sha256"]:
+            label, detail = ("changed-since-manifest",
+                             "edited after the plan manifest was created; review the "
+                             "change and regenerate it with pal_plan_manifest.py")
+        elif entry is not None and entry.get("embedded_matches_disk") is False:
+            label, detail = ("embedded-differs",
+                             "the text about to be sent is not the content of the "
+                             "file (omitted, truncated or changed mid-send)")
+        else:
+            continue
+        failures.append(("plan-manifest", path, label, detail))
+    return failures
+
+
 def run_check(
     *,
     payload_paths=None,        # modo CLI: lee/stat/hashea como main() hace hoy
@@ -349,8 +435,7 @@ def run_check(
     if prompt_content is not None:
         texts.append(("<composed-prompt>", prompt_content))
 
-    for name, content in texts:
-        failures.extend(iter_findings(name, content))
+    failures.extend(secret_findings(texts))
 
     # mechanical check (ledger mode only): every mcp_path must be covered
     if ledger_mode:
@@ -420,8 +505,11 @@ def run_check(
                 plan_manifest_entry["sha256"] = sha256_file(plan_manifest)
                 with open(plan_manifest, encoding="utf-8") as fh:
                     manifest = json.load(fh)
-                manifest_paths = {canon(f["path"]) for f in manifest.get("files", [])}
+                manifest_files = manifest.get("files", [])
+                manifest_paths = {canon(f["path"]) for f in manifest_files}
                 guard_covered = payload_canon | coverage_canon
+                failures.extend(manifest_content_failures(
+                    manifest_files, payload_entries, coverage_canon))
                 exclusions = {
                     "missing_from_payload": sorted(manifest_paths - guard_covered),
                     "extra_in_payload": sorted(guard_covered - manifest_paths),

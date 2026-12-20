@@ -59,15 +59,34 @@ os.environ["PAL_GUARD_STRICT"] = "1"
 
 sys.path.insert(0, SCRIPTS)
 
+import contextlib  # noqa: E402
+
 import httpx  # noqa: E402
 
 import server as pal_server  # noqa: E402,F401  (fork real, pineado)
 from providers import ModelProviderRegistry  # noqa: E402
+from providers.openai_compatible import OpenAICompatibleProvider  # noqa: E402
 from providers.shared import ProviderType  # noqa: E402
 from tools.chat import ChatTool  # noqa: E402
 
 import pal_guard_verify  # noqa: E402
 import pal_guarded_server as guard  # noqa: E402
+
+
+# Capturada antes de que ningún test instale el guard.
+_UNGUARDED_SEND = OpenAICompatibleProvider.generate_content
+
+
+@contextlib.contextmanager
+def unguarded():
+    """El ChatTool a pelo, patrón de comparación, no lleva contexto del guard y
+    desde v1.7.0 el embudo lo rechaza: aquí se usa el embudo original del fork."""
+    guarded_send = OpenAICompatibleProvider.generate_content
+    OpenAICompatibleProvider.generate_content = _UNGUARDED_SEND
+    try:
+        yield
+    finally:
+        OpenAICompatibleProvider.generate_content = guarded_send
 
 
 class RecordingTransport(httpx.BaseTransport):
@@ -184,7 +203,8 @@ def test_request_body_parity_guarded_vs_bare(fork_env, tmp_path, payload_dir):
     }
 
     bare = ChatTool()
-    result_bare = _run(bare.execute(dict(arguments)))
+    with unguarded():
+        result_bare = _run(bare.execute(dict(arguments)))
     guarded = guard.GuardedChatTool()
     result_guarded = _run(guarded.execute(dict(arguments)))
 
@@ -269,7 +289,8 @@ def test_continuation_round_behavior_documented(fork_env, tmp_path, payload_dir)
         "thinking_mode": "low",
     }
     bare = ChatTool()
-    r1 = _run(bare.execute(dict(args1)))
+    with unguarded():
+        r1 = _run(bare.execute(dict(args1)))
     offer = json.loads(r1[0].text)["continuation_offer"]
     continuation_id = offer["continuation_id"]
 
@@ -287,7 +308,8 @@ def test_continuation_round_behavior_documented(fork_env, tmp_path, payload_dir)
     assert enhanced["prompt"] != args2["prompt"], \
         "reconstruct_thread_context no enriqueció el prompt"
     n_requests_before = len(transport.requests)
-    r2 = _run(bare.execute(enhanced))
+    with unguarded():
+        r2 = _run(bare.execute(enhanced))
     assert json.loads(r2[0].text)["status"] == "continuation_available"
     assert len(transport.requests) == n_requests_before + 1
 
@@ -417,3 +439,64 @@ def test_guarded_continuation_round_observed(fork_env, tmp_path, payload_dir,
     ok = [r for r in sidecar if r.get("phase") == "response_ok"]
     assert len(ok) == 2, f"se esperaban 2 response_ok: {sidecar!r}"
 
+
+# --- 2026-12-20: contenido del plan y herramientas sin auditar, fork REAL -----
+
+def _send_plan(payload_dir, path):
+    return _run(guard.GuardedChatTool().execute({
+        "prompt": "[guard-session: plan]\nRevisa el plan.",
+        "absolute_file_paths": [path],
+        "working_directory_absolute_path": payload_dir,
+        "model": MODEL}))
+
+
+def test_plan_content_against_the_real_fork(fork_env, payload_dir):
+    """El fork real numera líneas y normaliza finales: un plan intacto pasa sin
+    falsa alarma (CRLF, salto de página, tildes, sin salto final) y el mismo
+    plan editado después del manifest no llega a salir."""
+    transport, state, _dump = fork_env
+    plan = os.path.join(payload_dir, "plan.md")
+    with open(plan, "wb") as fh:
+        fh.write("# Plan\r\nañadir\x0c tests\r\nfin".encode("utf-8"))
+    _write_manifest(state, "plan", [plan])
+    _send_plan(payload_dir, plan)
+    assert len(transport.requests) == 1
+
+    with open(plan, "ab") as fh:
+        fh.write(b" EDITADO")
+    with pytest.raises(guard.ToolExecutionError) as excinfo:
+        _send_plan(payload_dir, plan)
+    assert "changed-since-manifest" in str(excinfo.value)
+    assert len(transport.requests) == 1
+
+
+def test_file_the_real_fork_omits_is_blocked(fork_env, payload_dir):
+    """Por encima de 1 MB el fork sustituye el contenido por un aviso 'FILE TOO
+    LARGE' y sigue: el plan constaba como enviado sin haber salido."""
+    transport, state, _dump = fork_env
+    big = _payload_file(payload_dir, "grande.md", "linea\n" * 200_000)
+    _write_manifest(state, "plan", [big])
+    with pytest.raises(guard.ToolExecutionError) as excinfo:
+        _send_plan(payload_dir, big)
+    assert "embedded-differs" in str(excinfo.value)
+    assert transport.requests == []
+
+
+def test_only_chat_can_send_in_the_real_fork(fork_env, payload_dir):
+    transport, state, _dump = fork_env
+    assert guard.block_unaudited_tools(dict(pal_server.TOOLS)) == sorted([
+        "analyze", "clink", "codereview", "consensus", "debug", "precommit",
+        "refactor", "secaudit", "testgen", "thinkdeep"])
+
+    # segunda cerradura: aunque alguien invoque la herramienta directamente
+    target = _payload_file(payload_dir, "mod.py", "x = 1\n")
+    _run(pal_server.TOOLS["codereview"].execute({
+        "step": "revisa", "step_number": 1, "total_steps": 1,
+        "next_step_required": False, "findings": "nada",
+        "relevant_files": [target], "model": MODEL,
+        "review_validation_type": "external",
+        "working_directory_absolute_path": payload_dir}))
+    assert transport.requests == []
+    records = [json.loads(l) for l in
+               (state / "pal_guard_responses.jsonl").read_text().splitlines()]
+    assert [f["label"] for r in records for f in r["failures"]] == ["unaudited-send"]
