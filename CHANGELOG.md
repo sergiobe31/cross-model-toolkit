@@ -4,6 +4,37 @@ All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the `version` field of
 `plugins/cross-model-toolkit/.claude-plugin/plugin.json`. Dates from git history.
 
+## [2.0.0] — 2026-12-20
+
+The guard now ships with the plugin: whoever installs it gets every send checked, capped and logged.
+
+**Breaking.** The plugin's PAL keeps only `chat` plus the tools that never call a model; `consensus`,
+`codereview` and eight more are gone from it, because the guard cannot check them. Windows needs WSL.
+Project launchers that already ran the guard keep working unchanged, with the same signature.
+
+### Added
+- **`.mcp.json` starts the guard**, with no launcher script and no absolute paths. Log and spending
+  data live in `${CLAUDE_PLUGIN_DATA}`, so they survive updates. The signed file list is off here
+  (`PAL_GUARD_STRICT=1` turns it on).
+- **Signature shipped with each release** (`config/pal_guard_pins.json`, checked in CI): a fresh
+  install has nothing to sign. A local signature, if there is one, still wins.
+- **The secret scanner installs itself** on the first send.
+- **Ceilings per call**: `max_usd_per_call` (default $1) and `max_tokens_per_call` (off).
+- **Real cost, tokens and duration** of every send, from what OpenRouter reports, plus the
+  `/cross-model-toolkit:spend` skill to read them.
+- **Current prices**, asked to OpenRouter at most once a day per model: of 375 guarded sends, 227 had
+  no estimate because the committed table did not know their price. The guard takes the **dearest
+  provider** that could serve the call, not the list price, which belongs to one of the cheapest: the
+  first real send was charged 3.6 times it.
+
+### Fixed
+- **Token estimate in the guard** counted attached files twice (1.98x in 333 real sends) and left the
+  system prompt out.
+- `pal_pre_send_check.py --max-usd` let a send through when the model had no known price; now it blocks.
+- `pal_plan_manifest.py --slug` works without `--out`, as the docs already said, and takes `--state`.
+- README and CREDITS: PAL does run from a fork (the README said "not forked"), what that fork changes,
+  and a single list of reasoning models (the README also said 12 and 7, and CREDITS 5; it is 13).
+
 ## [1.7.0] — 2026-12-20
 
 Closes the gaps found in a review of what leaves the machine towards other models.

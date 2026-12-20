@@ -13,7 +13,7 @@ description: >-
 metadata:
   type: meta
   author: Sergio + Claude
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # Debate — adversarial chamber (Claude ↔ second model)
@@ -75,7 +75,12 @@ debate reveals a class of finding the core does not cover, and record the additi
 in the deliberation so the core can absorb it.
 
 ### Phase 2 — Adversary round (the second model)
-**Pre-send check first (hard-fail):** before ANY PAL call that includes files or pasted content,
+**Which PAL are you calling?** The plugin's own server
+(`mcp__plugin_cross-model-toolkit_pal__chat`) and projects whose `.mcp.json` launches
+`pal_guarded_server` run the **guard**: it audits every send in-process, so call `chat` directly
+and follow *Guarded PAL* below. Only a PAL without the guard needs the CLI check:
+
+**CLI pre-send check (PAL without the guard; hard-fail):** before ANY PAL call that includes files or pasted content,
 export the composed prompt to a temp file and run
 `python3 <plugin-root>/scripts/pal_pre_send_check.py --payload <files...> --prompt-file <prompt.txt> --model <slug> [--max-tokens N] [--max-usd X]`
 Exit 1 = **abort pre-send** — blacklisted filename, secret-pattern hit, pre-committed budget
@@ -96,21 +101,25 @@ round:
 — keep its `aggregate` line with the plan. In ad-hoc debates outside the Guardrail, `--ledger`
 is opt-in. Full contract: `references/pal-call-conventions.md`.
 
-**Guard server deployments (iteration 2, 2026-09-30 — projects whose `.mcp.json` points to
-`pal_guarded_server.sh`, e.g. rule_extraction):** the invocation is the STANDARD
-`mcp__pal__chat` — the guard audits in-process, no CLI pre-send step. Two obligations replace
-the CLI flags: (1) the prompt must open with `[guard-session: <slug>]` ALONE on its FIRST line
-(slug = debate/plan name; create the manifest in planning with
-`pal_plan_manifest.py --file <plan.md> --slug <slug>`); (2) the MANDATORY rule **"round with
-files ⇒ fresh thread"** — never pass `absolute_file_paths` on a `continuation_id` round (fork
-bug: duplicated turn + nested history, and file loss occurred with larger payloads; inline the
-files in the prompt with sha256 if the thread must be kept, watching the 60k prompt limit).
-The guard hard-rejects a files-call without slug/manifest, ledgerizes `guard:true` with
-`payloads`=delta + `history_files`, records the response hash in
-`state/pal_guard_responses.jsonl`, and `pal_guard_verify.py --run-id <id> --response-json <raw>`
-closes the deliberation↔sidecar loop — record the run_id in the deliberation header. Keep the
-CLI contract (`--ledger --plan-manifest --mcp-path`) for deployments WITHOUT the guard
-(fallback). Full contract: `references/pal-call-conventions.md` (section "Guard server").
+**Guarded PAL.** No CLI step. What changes for you:
+- **"Round with files ⇒ fresh thread" is MANDATORY** — never pass `absolute_file_paths` on a
+  `continuation_id` round (fork bug: duplicated turn + nested history, and file loss occurred with
+  larger payloads; inline the files in the prompt with sha256 if the thread must be kept, watching
+  the 60k prompt limit).
+- **A rejected send says why and what to do** (secret, forbidden file, ceiling, no known price,
+  manifest). Fix the cause; never rephrase to get around it. If a ceiling stops the call, tell the
+  user the estimate and let them decide: ceilings are theirs to change (`/plugin`).
+- **Signed file list (STRICT).** Off in the plugin, on in projects that set `PAL_GUARD_STRICT=1`
+  (e.g. rule_extraction). When on, the prompt opens with `[guard-session: <slug>]` ALONE on its
+  FIRST line (slug = debate/plan name) and the manifest is created in planning with
+  `pal_plan_manifest.py --file <plan.md> --slug <slug>`. If the guard cannot find it, its reject
+  message carries the exact command, state folder included.
+- **Trace.** The guard ledgerizes `guard:true` with `payloads`=delta + `history_files`, and records
+  the response hash, real cost and duration in `pal_guard_responses.jsonl`;
+  `pal_guard_verify.py --run-id <id> --response-json <raw>` closes the deliberation↔sidecar loop —
+  in Guardrail context record the run_id in the deliberation header. Keep the CLI contract
+  (`--ledger --plan-manifest --mcp-path`) for deployments WITHOUT the guard. Full contract:
+  `references/pal-call-conventions.md` (section "Guard server").
 
 Hand your position + the context to the second model via the standard call (see
 `references/pal-call-conventions.md`), framed to **attack**: find missing constraints, errors,
@@ -164,7 +173,8 @@ Deliver a verdict that is stronger than either opening position: what survived, 
 **conceded**, the decisive evidence, and the open dissents. Make the recommendation explicit.
 For decisions better served by a multi-model vote than a single adversary, consider
 `mcp__pal__consensus` as the synthesis engine (see `references/pal-call-conventions.md`) — its
-output is adjudicated like any other. Guard-server projects block it: ask each model with `chat`.
+output is adjudicated like any other. The guard (the plugin's own server included) blocks it: ask
+each model with `chat`.
 
 ## Guards
 - Advisory-only (informs, doesn't execute).

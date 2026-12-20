@@ -84,6 +84,11 @@ most 5): a file, symbol or section, plus the finding or question it would settle
 
 ## Pre-send check (hard-fail, before every hand-off)
 
+**With the guard there is nothing to run.** The plugin's own server
+(`mcp__plugin_cross-model-toolkit_pal__chat`, since v2.0.0) and projects whose `.mcp.json` launches
+`pal_guarded_server` make these same checks on every `chat` call — see *Guard server*. The command
+below is for a PAL without the guard.
+
 Before ANY PAL call that includes files or pasted content, export the composed prompt to a temp
 file and run:
 
@@ -102,7 +107,9 @@ python3 <plugin-root>/scripts/pal_pre_send_check.py --payload <files...> --promp
   allowance) from the committed price table `config/pal_price_table.json`.
 - **Exit 1 = abort pre-send** — do not send, fix the payload. Exit 0 = safe to send.
 - Pass `--max-tokens` / `--max-usd` to enforce a pre-committed dossier/cost ceiling (the
-  headless substitute for a "may I attach this?" question).
+  headless substitute for a "may I attach this?" question). Since v2.0.0, `--max-usd` with a model
+  whose price is missing from the table (or a table over 90 days old) is a HARD-FAIL (`no-price`);
+  it used to skip the check and let the send through.
 - **Ledger mode** (`--ledger`, or env `PAL_LEDGER=1`; `--no-ledger` wins over the env): also
   enforces a mechanical check — every `--mcp-path` must canonically equal a `--payload` or a
   `--declared-extra` path — and appends one record to the send ledger (below). In ledger mode
@@ -133,7 +140,8 @@ diff against the manifest, null without it), `est_tokens`, `est_cost_usd`, `fail
 findings: blacklist / secret / scanner / budget / mcp-path / plan-manifest).
 
 - The state dir is anchored to the script (`<plugin-root>/state`); env `PAL_STATE_DIR` overrides
-  it (test hook only).
+  it. The plugin's own server sets it to `${CLAUDE_PLUGIN_DATA}`, which survives updates; project
+  launchers leave it unset.
 - The ledger rotates above 5 MB (`pal_send_ledger.1.jsonl`, previous backup
   overwritten). Rotation and append both happen inside a single critical section
   guarded by `fcntl.flock(LOCK_EX)` on a lateral `state/ledger.lock` file — two
@@ -146,8 +154,7 @@ findings: blacklist / secret / scanner / budget / mcp-path / plan-manifest).
 it cannot see what the actual MCP call carries — structural binding (a wrapper that injects the
 flags) is iteration 2.
 
-*Note (2026-09-30): in deployments where the guard server is active (`.mcp.json` →
-`mcp/pal_guarded_server.sh`), CLI ledger entries coexist with the guard's `guard:true` entries
+*Note (2026-09-30): in deployments where the guard server is active, CLI ledger entries coexist with the guard's `guard:true` entries
 — same schema plus declared extra fields. See "Guard server" below.*
 
 ## Guard server (iteration 2, 2026-09-30)
@@ -155,9 +162,28 @@ flags) is iteration 2.
 The PAL MCP server can run **guarded**: `pal_guarded_server.py` (plugin `scripts/`) imports the
 SHA-pinned PAL fork in-process, swaps `TOOLS["chat"]` for `GuardedChatTool`, and audits the
 **effective prompt** — the exact kwargs about to enter `provider.generate_content`, the only
-funnel every branch of `SimpleTool.execute` traverses — BEFORE anything is transmitted. Deployed
-in this repo via `mcp/pal_guarded_server.sh` (mirror of `pal_server.sh` + `PAL_GUARD_STRICT=1`);
-`.mcp.json` points to it. `pal_server.sh` remains as the documented fallback (visible bypass).
+funnel every branch of `SimpleTool.execute` traverses — BEFORE anything is transmitted. Two
+deployments:
+
+| | Plugin (since v2.0.0) | Project launcher (e.g. rule_extraction) |
+|---|---|---|
+| Started by | the plugin's `.mcp.json` | the project's `mcp/pal_guarded_server.sh`; `pal_server.sh` is its unguarded fallback (visible bypass) |
+| State folder | `${CLAUDE_PLUGIN_DATA}` | `<plugin-root>/state` of the checkout it points at |
+| Signed file list (STRICT) | off; `PAL_GUARD_STRICT=1` in the environment turns it on | on |
+| Ceilings | `max_usd_per_call` (default $1), `max_tokens_per_call` (off) | none unless the launcher exports them |
+
+**Spending (2026-12-20).** `PAL_GUARD_MAX_USD` and `PAL_GUARD_MAX_TOKENS` are ceilings per call
+(0/unset = none; a value that is not a number refuses to start). Before sending, the guard compares
+them with an estimate: effective prompt + system prompt, each counted once, plus 2x that as answer, at
+the rate of the **dearest provider OpenRouter could pick** for that model. The price on OpenRouter's
+model list belongs to one of the cheapest (the first real send was charged 3.6x it), so a ceiling
+built on it would not hold. Rates are public, fetched at most once a day per model into
+`state/openrouter_prices.json` (offline fallback: the list prices in `config/pal_price_table.json`).
+So `est_cost_usd` in guard entries is a cautious figure, usually well above the real cost. No known
+price + a money ceiling = reject (`no-price`).
+Where the answer could still break the ceiling, the guard also lowers `max_tokens`; the fork does not
+forward it for models without temperature (`gpt-5.6-sol-pro`, `gpt-5.2-pro`, `o3`/`o4`). What was
+really spent goes to the sidecar, and `pal_spend.py` (the `/spend` skill) adds it up.
 
 **Ledger (guard mode).** Same schema as the CLI plus declared extra fields: `guard: true`,
 `strict`, `manifest` (bool), `history_files`, `processed_files_delta`, `files_skipped_by_thread`,
@@ -191,10 +217,11 @@ Blocked rather than audited because the transcripts show no use of them; to brin
 it first.
 
 **STRICT mode.** Default ON in code (`PAL_GUARD_STRICT=0` is the documented opt-out, labelled
-`strict:false` in the ledger). A call with `absolute_file_paths` must open line 1 of the prompt
+`strict:false` in the ledger; it is the plugin's default, see the table above). A call with `absolute_file_paths` must open line 1 of the prompt
 with `[guard-session: <slug>]` (the marker anywhere else is ambiguous → reject) and
 `state/manifests/<slug>.json` must exist (create it in planning:
-`pal_plan_manifest.py --file <plan> --slug <slug>`, atomic tmp+rename). A call without files
+`pal_plan_manifest.py --file <plan> --slug <slug>`, atomic tmp+rename; add `--state <dir>` when the
+guard's state folder is not `<plugin-root>/state` — the reject message prints the full command). A call without files
 without slug passes, labelled `manifest:false`. Plan manifests are per-debate, not per-process
 (`manifests/<slug>.json`). Since 2026-10-03 STRICT additionally imposes mechanically the
 "round with files ⇒ fresh thread" convention: a call with `absolute_file_paths` AND a
@@ -207,7 +234,10 @@ audited.
 **Sidecar — `state/pal_guard_responses.jsonl`.** One record per run under the same flock as the
 send ledger: `phase` = `response_ok | guard_reject | pre_send_failed | post_send_failed`,
 `run_id`, `model`, `cause_type` (failure phases), `response_sha256` (response_ok),
-`continuation_id` (response_ok), and for `guard_reject` the cause: `reason`, `failures` (same shape
+`continuation_id` (response_ok); whenever a model was called, `usage` (`model_calls`, `input_tokens`,
+`output_tokens`, `reasoning_tokens`, `cost_usd` as charged by OpenRouter, `byok` if the user's own
+provider key paid) and `duration_s` — a figure the answer did not report is null, never 0; and for
+`guard_reject` the cause: `reason`, `failures` (same shape
 as the ledger, first 50) and `failures_total`. Most rejects happen before the audit and never reach
 the ledger, so this is their only trace. `post_send_failed` means the httpx request hook fired OR the
 original provider was invoked (conservative fallback when the hook cannot be installed against
@@ -219,13 +249,15 @@ response is never hidden). Verify a saved response against the sidecar with
 `pal_guard_verify.py --run-id <id> --response-json <file> [--state <dir>]`: exit 0 only when the
 recomputed hash matches the `response_ok` record.
 
-**Pins + heartbeat.** `pal_guard_pins.py --update` signs `state/guard_pins.json` (registry
+**Pins + heartbeat.** Each release ships its signature, `config/pal_guard_pins.json` (written with
+`pal_guard_pins.py --release`, checked in CI), so a fresh install signs nothing. Whoever changes the
+registry or the settings on purpose signs locally with `pal_guard_pins.py --update`, and that local
+`<plugin-root>/state/guard_pins.json` is then the one in force. Both cover the same values (registry
 sha256, secret-scan rules sha256, locale/default model/disabled tools/turn limits, `fork_commit`, and
 `fork_modules_sha256` — a digest over the fork modules the guard relies on, so code drift of the
 checkout is also caught). Startup recomputes and **aborts on any mismatch**; `DISABLED_TOOLS`
 containing `chat` refuses to start; a heartbeat (pid, pins sha, guard version) appends to
-`state/guard_sessions.jsonl`. First run after deploying: `python scripts/pal_guard_pins.py
---update`.
+`state/guard_sessions.jsonl`.
 
 **Mandatory convention — "round with files ⇒ fresh thread".** The pinned fork has a
 continuation bug: `get_thread` returns a deserialized copy (conversation_memory.py:301), the
@@ -258,10 +290,9 @@ review):**
 - **Prompt copies.** `state/prompts/` may hold copies of REJECTED prompts — a rejected prompt
   typically contains the very secret that tripped the scan. They are local-disk artifacts of the
   audit (never transmitted); delete them manually after review (no automatic retention policy).
-- **Token/cost estimate.** In guard mode `est_tokens`/`est_cost_usd` may count the embedded
-  blob twice (it is scanned standalone AND inside the effective prompt). These fields are an
-  estimate for budgeting, not an audit artifact — the audit hashes are the per-file and prompt
-  sha256.
+- **Token/cost estimate.** Fixed in v2.0.0. Guard entries written before it counted the embedded
+  files twice (scanned standalone AND inside the effective prompt): in 333 real sends with files,
+  `est_tokens` was 1.98x the true figure (median). Do not compare estimates across that date.
 - **Pre-guard history scan (residual corrected).** The secret-scan DOES cover re-injected
   conversation history — it travels inside the effective prompt that the guard audits and
   hashes. What is NOT re-done per-file is the certification of history-carried files (they

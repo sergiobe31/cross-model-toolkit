@@ -314,9 +314,8 @@
         <p>A genuine second opinion that catches what single-model self-review misses. <code>/debate</code> pits your position against the second model under an evidence gate, then synthesizes a verdict stronger than either side — or just ask Claude: <em>“get a second opinion on this code.”</em> The second model can only find what it's shown, so Claude builds the dossier to a checklist and declares what it left out; the adversary can ask for what it's missing, and Claude checks each request before serving it.</p>
         <div class="badges">
           <span class="badge c">skill · /debate</span>
-          <span class="badge g">PAL · codereview</span>
-          <span class="badge g">PAL · secaudit</span>
-          <span class="badge g">PAL · debug</span>
+          <span class="badge g">PAL · chat</span>
+          <span class="badge g">every send checked first</span>
         </div>
       </div>
     </div>
@@ -337,7 +336,7 @@
     <div class="golden">
       <span class="glabel">The discipline</span>
       <h2>Nothing the second model says is trusted until it's verified against ground truth.</h2>
-      <p>Its output is a <strong>proposal, not truth</strong>. Claude checks it claim-by-claim against <code>file:line</code> / source / trace and tags each one. Verification cuts both ways: it catches a real bug <strong>and</strong> it clears a false alarm. That's what turns a second model from a liability into an asset. The gate runs in both directions. Outbound, both skills run a <strong>pre-send check</strong> — secret regexes and a filename blacklist — that hard-fails before anything leaves the machine; opt in to the <strong>guarded PAL server</strong> and that audit moves into the last mile — in-process, on the exact prompt, at the single provider funnel every code path traverses — plus a per-task plan-bundle manifest (declared files must actually arrive). Anything suspicious fails closed: nothing is sent, and with the ledger on the block itself is recorded as <code>hard_fail</code>. Inbound, adjudication checks everything that comes back, and under the guard every response is hash-pinned so the archived transcript is provably what the model said.</p>
+      <p>Its output is a <strong>proposal, not truth</strong>. Claude checks it claim-by-claim against <code>file:line</code> / source / trace and tags each one. Verification cuts both ways: it catches a real bug <strong>and</strong> it clears a false alarm. That's what turns a second model from a liability into an asset. The gate runs in both directions. Outbound, a <strong>guard</strong> ships with the plugin and audits the last mile — in-process, on the exact prompt, at the single provider funnel every code path traverses: secrets (gitleaks plus our own rules), forbidden filenames, and a cost ceiling. Strict projects can also require a per-task plan-bundle manifest (declared files must actually arrive). Anything suspicious fails closed: nothing is sent, and the block itself is recorded. Inbound, adjudication checks everything that comes back; every response is hash-pinned, so the archived transcript is provably what the model said, and logged with what it really cost.</p>
       <div class="tags">
         <span class="gtag">REAL</span>
         <span class="gtag">SMELL</span>
@@ -360,7 +359,7 @@
   <div class="wrap">
     <div class="sec-head">
       <h2>What's in the box</h2>
-      <p>The second model reaches Claude through PAL — a bundled MCP server that connects to OpenRouter and exposes the model as tools. Two skills are pre-built choreographies of the verify-don't-trust loop; the rest you call directly.</p>
+      <p>The second model reaches Claude through PAL — a bundled MCP server that connects to OpenRouter and exposes the model as tools, behind a guard that checks every send. Two skills are pre-built choreographies of the verify-don't-trust loop, a third tells you what it all cost; the rest you call directly.</p>
     </div>
     <div class="toolbox">
       <div class="tgroup">
@@ -368,39 +367,33 @@
         <div class="row">
           <span class="badge c">/interceptor — idea → prompt</span>
           <span class="badge c">/debate — stress-test a decision</span>
+          <span class="badge c">/spend — what the second model really cost</span>
         </div>
       </div>
       <div class="tgroup">
         <span class="glabel2">Guard</span>
         <div class="row">
-          <span class="badge c">pre-send check — secrets + cost estimate, hard-fail (both skills)</span>
-          <span class="badge c">guarded PAL server (opt-in) — last-mile audit, fail-closed</span>
-          <span class="badge c">plan-bundle manifests + per-file SHA-256 ledger</span>
-          <span class="badge c">response sidecar + verify — hash-checked transcripts</span>
+          <span class="badge c">on from the first start — nothing to sign or switch on</span>
+          <span class="badge c">secrets + forbidden files — last-mile audit, fail-closed</span>
+          <span class="badge c">ceiling per call — $1 by default, priced at the dearest provider</span>
+          <span class="badge c">log of every send — SHA-256, real cost, tokens, duration</span>
+          <span class="badge c">plan-bundle manifests — optional, for strict projects</span>
         </div>
       </div>
       <div class="tgroup">
-        <span class="glabel2">Think / decide</span>
+        <span class="glabel2">Second model</span>
         <div class="row">
-          <span class="badge g">chat</span><span class="badge g">consensus</span><span class="badge g">challenge</span>
-          <span class="badge g">thinkdeep</span><span class="badge g">planner</span>
+          <span class="badge g">chat — the only tool that sends anything out</span>
         </div>
       </div>
       <div class="tgroup">
-        <span class="glabel2">Code</span>
+        <span class="glabel2">Local helpers</span>
         <div class="row">
-          <span class="badge g">codereview</span><span class="badge g">precommit</span><span class="badge g">secaudit</span>
-          <span class="badge g">testgen</span><span class="badge g">refactor</span><span class="badge g">debug</span>
-          <span class="badge g">tracer</span><span class="badge g">docgen</span><span class="badge g">analyze</span>
-        </div>
-      </div>
-      <div class="tgroup">
-        <span class="glabel2">Util</span>
-        <div class="row">
+          <span class="badge g">challenge</span><span class="badge g">planner</span><span class="badge g">tracer</span><span class="badge g">docgen</span>
           <span class="badge g">listmodels</span><span class="badge g">apilookup</span><span class="badge g">version</span>
         </div>
       </div>
-      <div class="foot"><strong>Any OpenRouter model</strong> works — GLM-5.2 is just the default. Name the model you want per call; <strong>12 curated models</strong> ship at their real context window with reasoning on.</div>
+      <div class="foot"><strong>Any OpenRouter model</strong> works — GLM-5.2 is just the default. Name the model you want per call; <strong>13 curated models</strong> ship at their real context window with reasoning on. PAL's other ten tools (<code>consensus</code>, <code>codereview</code>…) are removed: they would send without passing the guard.</div>
     </div>
   </div>
 </section>
@@ -534,23 +527,23 @@
   <div class="wrap">
     <div class="sec-head">
       <h2>Make it yours</h2>
-      <p>The two skills are a starting point, not the ceiling.</p>
+      <p>The skills are a starting point, not the ceiling.</p>
     </div>
     <div class="xgrid">
       <div class="xcard">
         <h4>Any OpenRouter model</h4>
-        <p>Name it per call — <code>openai/gpt-5</code>, <code>google/gemini-2.5-pro</code>, <code>x-ai/grok-4</code>, <code>deepseek/*</code>… GLM-5.2 is just the default; there's no allowlist.</p>
+        <p>Name it per call — <code>openai/gpt-5</code>, <code>moonshotai/kimi-k3</code>, <code>deepseek/*</code>… GLM-5.2 is just the default; there's no allowlist, only a ceiling per call.</p>
       </div>
       <div class="xcard">
-        <h4>The full PAL menu</h4>
-        <p>17 tools, callable directly — just ask Claude to use them (<em>“have the second model trace this”</em>). The two skills only wrap the most common loops.</p>
+        <h4>Just ask</h4>
+        <p>No skill needed for a quick opinion: <em>“have the second model review this file”</em>. Claude calls <code>chat</code>, the guard checks the send, and Claude adjudicates the answer.</p>
       </div>
       <div class="xcard">
         <h4>Add your own skill</h4>
         <p>Fork the repo and drop a <code>SKILL.md</code> next to <code>/interceptor</code> and <code>/debate</code>. Same plugin, your own choreography of the loop.</p>
       </div>
     </div>
-    <div class="xnote">Update: GLM-5.2 now ships at its full <strong>1M-token context</strong> and with <strong>OpenRouter reasoning</strong> on by default (xhigh, dialable per call) — both wired in and verified live against the running server (see the real cases above). Reasoning rides a minimal, SHA-pinned fork of PAL; every non-flagged model stays byte-identical to upstream. Sep 2026: a <strong>pre-send secrets guard</strong> hard-fails before any payload leaves the machine, <code>/debate</code> ends in a <strong>three-valued verdict</strong> (GO / conditional / NO-GO, with residual disagreements escalated to the human instead of papered over). Oct 2026: the guard went <strong>in-process</strong> — an opt-in guarded PAL server audits the effective prompt at the provider funnel (fail-closed), enforces per-task plan-bundle manifests (STRICT; rounds with files must run on fresh threads, mechanically), and ledgers every send and every response with verifiable SHA-256 hashes. v1.5.0 also grows the curated registry to <strong>12 models</strong>, all reasoning-flagged — Xiaomi MiMo v2.6 Flash, Qwen 3.8 Flash, GLM-5.3 Flash and a dated DeepSeek V4.1 Flash snapshot are the newest. v1.5.1 disables PAL's <code>clink</code> (it spawns agent CLIs with edit rights, outside the guard), so the menu stays 17 advisory tools. v1.6.0 makes the dossier explicit: a six-point checklist (target, dependencies, callers, tests, runtime inputs, contract), a declared <em>not included</em> list, up to five <strong>context requests</strong> from the adversary — each checked, then granted or denied — and a fit order when it won't fit one call: trim, bigger window, then partition by coupling.</div>
+    <div class="xnote">Update: GLM-5.2 now ships at its full <strong>1M-token context</strong> and with <strong>OpenRouter reasoning</strong> on by default (xhigh, dialable per call) — both wired in and verified live against the running server (see the real cases above). Reasoning rides a minimal, SHA-pinned fork of PAL; every non-flagged model stays byte-identical to upstream. Sep 2026: a <strong>pre-send secrets guard</strong> hard-fails before any payload leaves the machine, <code>/debate</code> ends in a <strong>three-valued verdict</strong> (GO / conditional / NO-GO, with residual disagreements escalated to the human instead of papered over). Oct 2026: the guard went <strong>in-process</strong> — an opt-in guarded PAL server audits the effective prompt at the provider funnel (fail-closed), enforces per-task plan-bundle manifests (STRICT; rounds with files must run on fresh threads, mechanically), and ledgers every send and every response with verifiable SHA-256 hashes. v1.5.0 also grows the curated registry to <strong>12 models</strong>, all reasoning-flagged — Xiaomi MiMo v2.6 Flash, Qwen 3.8 Flash, GLM-5.3 Flash and a dated DeepSeek V4.1 Flash snapshot are the newest. v1.5.1 disables PAL's <code>clink</code> (it spawns agent CLIs with edit rights, outside the guard), so the menu stays 17 advisory tools. v1.6.0 makes the dossier explicit: a six-point checklist (target, dependencies, callers, tests, runtime inputs, contract), a declared <em>not included</em> list, up to five <strong>context requests</strong> from the adversary — each checked, then granted or denied — and a fit order when it won't fit one call: trim, bigger window, then partition by coupling. Dec 2026, v2.0.0: the guard is no longer opt-in — it <strong>ships inside the plugin</strong>, with a ceiling per call and a record of what each send really cost (<code>/spend</code>). Only <code>chat</code> can send; the tools the guard cannot audit are gone from the menu. The ceiling assumes the dearest provider because the first real send through it was charged 3.6 times OpenRouter's list price.</div>
   </div>
 </section>
 

@@ -14,7 +14,7 @@ description: >-
 metadata:
   type: meta
   author: Sergio + Claude
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Interceptor — idea → ready-to-paste prompt
@@ -95,15 +95,16 @@ in. Otherwise state your assumptions in the diagnosis.
 ### Phase 5 — Draft (single-model, or cross-model via PAL)
 - **Default (single-model):** Claude drafts the prompt from the rubric below.
 - **Cross-model (when the PAL MCP is available and the idea is non-trivial, or the user opts
-  in):** before the call, run the **pre-send check** (hard-fail): export the composed hand-off to
-  a temp file and run
+  in):** with the **guarded** PAL — the plugin's own server
+  (`mcp__plugin_cross-model-toolkit_pal__chat`) and projects whose `.mcp.json` launches
+  `pal_guarded_server` — call `chat` directly: it audits each send in-process and a rejected one
+  says why. NEVER attach files on a continuation round (mandatory "round with files ⇒ fresh
+  thread"); projects with `PAL_GUARD_STRICT=1` also need `[guard-session: <slug>]` on the first
+  line. See the "Guard server" section of `references/pal-call-conventions.md`. With a PAL that has
+  **no guard**, first run the **pre-send check** (hard-fail): export the composed hand-off to a
+  temp file and run
   `python3 <plugin-root>/scripts/pal_pre_send_check.py --payload <files...> --prompt-file <prompt.txt> --model <slug>`
-  (exit 1 = abort pre-send; the check also has a ledger mode — full contract in
-  `references/pal-call-conventions.md`). In projects whose PAL server is the **guard**
-  (`.mcp.json` → `pal_guarded_server.sh`, e.g. rule_extraction) the invocation is the standard
-  `mcp__pal__chat` — no CLI step; instead open the prompt with `[guard-session: <slug>]` on the
-  first line and NEVER attach files on a continuation round (mandatory "round with files ⇒
-  fresh thread" — see the "Guard server" section of `references/pal-call-conventions.md`).
+  (exit 1 = abort pre-send; the check also has a ledger mode — full contract in the same file).
   Then hand the assembled
   context + idea + rubric to the second model via the standard call (see
   `references/pal-call-conventions.md`: `mcp__pal__chat`, session model or default `z-ai/glm-5.2`,

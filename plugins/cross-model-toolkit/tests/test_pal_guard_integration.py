@@ -110,8 +110,10 @@ class RecordingTransport(httpx.BaseTransport):
             "choices": [{"index": 0, "finish_reason": "stop",
                           "message": {"role": "assistant",
                                       "content": self.canned_content}}],
+            # forma real de OpenRouter: `cost` es un campo que el SDK no declara
             "usage": {"prompt_tokens": 42, "completion_tokens": 7,
-                      "total_tokens": 49},
+                      "total_tokens": 49, "cost": 0.00123,
+                      "completion_tokens_details": {"reasoning_tokens": 5}},
         }
         return httpx.Response(200,
                               headers={"Content-Type": "application/json"},
@@ -136,7 +138,10 @@ def fork_env(tmp_path, monkeypatch):
     provider._client = None  # fuerza rebuild del client con el transport
 
     guard.install_generate_content_guard()
+    guard.install_usage_hook()
     guard.install_http_hook()
+    monkeypatch.setattr(guard.pal_prices, "_fetch",
+                        lambda model: [[0, 1.0, 10.0]])
     return transport, state, dump
 
 
@@ -500,3 +505,44 @@ def test_only_chat_can_send_in_the_real_fork(fork_env, payload_dir):
     records = [json.loads(l) for l in
                (state / "pal_guard_responses.jsonl").read_text().splitlines()]
     assert [f["label"] for r in records for f in r["failures"]] == ["unaudited-send"]
+
+
+def _shipped_env():
+    """Entorno que declara el .mcp.json del plugin (solo valores literales)."""
+    with open(os.path.join(TESTS_DIR, "..", ".mcp.json"), encoding="utf-8") as fh:
+        pal = json.load(fh)["mcpServers"]["pal"]
+    return pal, {k: v for k, v in pal["env"].items() if "${" not in v}
+
+
+def test_release_pins_match_what_the_plugin_ships(monkeypatch):
+    """La firma publicada tiene que valer para el fork, el registro y los ajustes
+    que instala el plugin: si no, a quien lo instale no le arranca."""
+    pal, env = _shipped_env()
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("LOCALE", raising=False)
+    assert env["PAL_FORK_COMMIT"] in pal["args"][1]
+    with open(guard.pal_guard_pins.RELEASE_PINS, encoding="utf-8") as fh:
+        assert json.load(fh) == guard.pal_guard_pins.compute_pins(), (
+            "regenera config/pal_guard_pins.json con pal_guard_pins.py --release")
+
+
+def test_real_sdk_response_yields_cost_tokens_and_duration(fork_env, payload_dir):
+    _transport, state, _dump = fork_env
+    _run(guard.GuardedChatTool().execute({
+        "prompt": "hola", "working_directory_absolute_path": payload_dir,
+        "model": MODEL}))
+    (rec,) = [json.loads(l) for l in
+              (state / "pal_guard_responses.jsonl").read_text().splitlines()]
+    assert rec["usage"] == {"model_calls": 1, "input_tokens": 42, "output_tokens": 7,
+                            "reasoning_tokens": 5, "cost_usd": 0.00123}
+    assert rec["duration_s"] >= 0
+
+
+def test_money_ceiling_reaches_the_request_as_max_tokens(fork_env, payload_dir, monkeypatch):
+    transport, _state, _dump = fork_env
+    monkeypatch.setenv("PAL_GUARD_MAX_USD", "0.2")
+    _run(guard.GuardedChatTool().execute({
+        "prompt": "hola", "working_directory_absolute_path": payload_dir,
+        "model": MODEL}))
+    assert 15_000 < json.loads(transport.requests[0]["body"])["max_tokens"] <= 20_000

@@ -3,9 +3,18 @@
 
 The guard server runs the pinned PAL fork in-process; drift of either the
 model registry config or the fork's own code would silently change what the
-guard audits. `pal_guard_pins.py --update` recomputes and writes
-``state/guard_pins.json``; ``pal_guarded_server.verify_pins()`` recomputes at
-startup and refuses to serve on any mismatch.
+guard audits. ``pal_guarded_server.verify_pins()`` recomputes the pins at
+startup and refuses to serve on any mismatch with the signed ones.
+
+Two signatures, in this order:
+  state/guard_pins.json        LOCAL, written by ``--update`` by whoever changes
+                               the registry or the settings on purpose
+  config/pal_guard_pins.json   RELEASE, committed with each version and checked in
+                               CI, so a fresh install has nothing to sign
+
+Both live next to the code they vouch for, never in PAL_STATE_DIR: a local
+signature must not outlive the version it was made for. Neither protects against
+whoever can edit this repo; they catch accidental or third-party drift.
 
 Pins recorded:
   registry_sha256        sha256 of the OPENROUTER_MODELS_CONFIG_PATH registry file
@@ -19,7 +28,8 @@ Pins recorded:
                          ``server.__file__``
 
 Usage:
-  pal_guard_pins.py --update
+  pal_guard_pins.py --update    sign this machine's current state
+  pal_guard_pins.py --release   maintainer: rewrite the committed signature
 """
 
 import argparse
@@ -129,23 +139,35 @@ def compute_pins():
     }
 
 
+_PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RELEASE_PINS = os.path.join(_PLUGIN_ROOT, "config", "pal_guard_pins.json")
+
+
 def pins_file(state=None):
-    if state is None:
-        from pal_pre_send_check import state_dir
-        state = state_dir()
-    return os.path.join(state, "guard_pins.json")
+    return os.path.join(state or os.path.join(_PLUGIN_ROOT, "state"),
+                        "guard_pins.json")
 
 
-def update(state=None):
-    pins = compute_pins()
-    pins["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
-    path = pins_file(state)
+def active_pins_file(state=None):
+    """The signature in force: the local one if there is one, else the release's."""
+    local = pins_file(state)
+    return local if os.path.exists(local) else RELEASE_PINS
+
+
+def _write(path, pins):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(pins, fh, indent=2, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, path)
+
+
+def update(state=None):
+    pins = compute_pins()
+    pins["updated"] = datetime.datetime.now().isoformat(timespec="seconds")
+    path = pins_file(state)
+    _write(path, pins)
     return path, pins
 
 
@@ -153,10 +175,16 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--update", action="store_true",
                     help="recompute and write state/guard_pins.json")
+    ap.add_argument("--release", action="store_true",
+                    help="maintainer: recompute and write config/pal_guard_pins.json")
     args = ap.parse_args(argv)
-    if not args.update:
-        ap.error("nothing to do: pass --update")
-    path, pins = update()
+    if args.update == args.release:
+        ap.error("pass either --update or --release")
+    if args.release:
+        path, pins = RELEASE_PINS, compute_pins()
+        _write(path, pins)
+    else:
+        path, pins = update()
     print(f"[pal-guard-pins] wrote {path}")
     print(f"[pal-guard-pins] fork_commit={pins['fork_commit']} "
           f"fork_modules_sha256={pins['fork_modules_sha256'][:16]}... "
