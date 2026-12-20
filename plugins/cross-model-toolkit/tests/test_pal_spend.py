@@ -33,8 +33,15 @@ def test_report_adds_folders_once_and_says_what_is_missing(tmp_path, capsys):
     assert pal_spend.main(["--state", a, "--state", b, "--state", a,
                            "--state", str(tmp_path / "missing")]) == 0
     out = capsys.readouterr().out
-    assert "$1.0000 in 4 sends" in out
+    assert "$1.0000 in 2 send(s)" in out
     assert "2 send(s) whose cost was not recorded" in out
+
+
+def test_unknown_costs_never_look_free(tmp_path, capsys):
+    assert pal_spend.main(["--state", _log(tmp_path / "a", RECORDS[2:3])]) == 0
+    out = capsys.readouterr().out
+    assert "unknown" in out and "No send with a known cost yet" in out
+    assert "$0" not in out and "0.0000" not in out
 
 
 def test_days_filter_and_empty_log(tmp_path, capsys):
